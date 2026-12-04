@@ -42,6 +42,8 @@ constexpr uint8_t SGM41562_REG_BATFET = 0x06;      // bit 5 = BATFET off (ship m
 constexpr uint8_t AW32001_ADDR = 0x49;
 constexpr uint8_t AW32001_REG_CHIP_ID = 0x0A;
 constexpr uint8_t AW32001_CHIP_ID = 0x49;
+constexpr uint8_t CX25601N_REG_STATUS = 0x1E;      // CHG_STAT [4:3] (vendor driver)
+constexpr uint8_t CX25601N_REG_FAULT = 0x1F;       // bit 7 set while VBUS is absent (measured)
 
 // The gauge's I2C controller (Wire or Wire1) per BoardConfig. On single-bus SoCs
 // (ESP32-C3, SOC_I2C_NUM == 1) Wire1 doesn't exist, so always use Wire there.
@@ -563,17 +565,27 @@ bool readGaugeMillivolts(uint16_t& out) {
 }
 
 uint8_t chargerStatusReg() {
-  return activeCharger().type == BoardConfig::ChargerType::Bq25896 ? BQ25896_REG_STATUS : SGM41562_REG_STATUS;
+  switch (activeCharger().type) {
+    case BoardConfig::ChargerType::Aw32001:
+    case BoardConfig::ChargerType::Sgm41562:
+      return SGM41562_REG_STATUS;
+    case BoardConfig::ChargerType::Cx25601n:
+      return CX25601N_REG_STATUS;
+    default:
+      return BQ25896_REG_STATUS;
+  }
 }
 
 // CHRG_STAT [4:3] from the charger IC: 01 pre-charge or 10 fast-charge means
-// charging (11 = charge done). `known` is false with no charger or a failed read.
+// charging (11 = charge done). The CX25601N counts 11 as top-off, still charging.
+// `known` is false with no charger or a failed read.
 bool readChargerCharging(bool& known) {
   const auto& c = activeCharger();
   uint8_t status = 0;
   known = c.addr != 0 && readReg8(c.addr, chargerStatusReg(), status);
   if (!known) return false;
   const uint8_t chrg = (status >> 3) & 0x03;
+  if (c.type == BoardConfig::ChargerType::Cx25601n) return chrg != 0x00;
   return chrg == 0x01 || chrg == 0x02;
 }
 
@@ -630,14 +642,18 @@ bool readChargerExternalPower(bool& known) {
     return false;
   }
   uint8_t status = 0;
-  if (!readReg8(c.addr, chargerStatusReg(), status)) {
+  // The CX25601N's VBUS_STAT reads 000 with USB in (the vendor init disables
+  // D+/D- detection); 0x1F bit 7 is set exactly while the cable is out.
+  const uint8_t reg =
+      c.type == BoardConfig::ChargerType::Cx25601n ? CX25601N_REG_FAULT : chargerStatusReg();
+  if (!readReg8(c.addr, reg, status)) {
     known = false;
     return false;
   }
   known = true;
-  // Stock (FUN_4200a124 -> FUN_42011620) treats REG08 bit 1 as "USB present"
-  // (AW32001: PG_STAT, the same bit).
-  if (c.type != BoardConfig::ChargerType::Bq25896) return (status & 0x02) != 0;
+  // Stock (FUN_4200a124 -> FUN_42011620) treats REG08 bit 1 as "USB present".
+  if (c.type == BoardConfig::ChargerType::Sgm41562 || c.type == BoardConfig::ChargerType::Aw32001) return (status & 0x02) != 0;
+  if (c.type == BoardConfig::ChargerType::Cx25601n) return (status & 0x80) == 0;
   const uint8_t vbus = (status >> 5) & 0x07;
   const bool powerGood = (status & 0x04) != 0;
   return (vbus != 0x00 && vbus != 0x07) || powerGood;
