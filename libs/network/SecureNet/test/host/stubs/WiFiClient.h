@@ -14,6 +14,10 @@ struct FakeNet {
     static unsigned long ms = 0;
     return ms;
   }
+  static unsigned long& writeDelay() {
+    static unsigned long ms = 0;
+    return ms;
+  }
   static size_t& bytesRead() {
     static size_t n = 0;
     return n;
@@ -51,6 +55,7 @@ class WiFiClient : public Client {
   }
   size_t write(uint8_t b) override { return write(&b, 1); }
   size_t write(const uint8_t* buf, size_t size) override {
+    delay(FakeNet::writeDelay());
     FakeNet::requests().back().append(reinterpret_cast<const char*>(buf), size);
     return size;
   }

@@ -28,6 +28,7 @@ static void reset(std::initializer_list<std::string> replies) {
   FakeNet::requests().clear();
   FakeNet::hosts().clear();
   FakeNet::readDelay() = 0;
+  FakeNet::writeDelay() = 0;
   FakeNet::bytesRead() = 0;
   FakeNet::holdOpen() = false;
   fakeNow() = 0;
@@ -78,8 +79,87 @@ static void testUrls() {
     assert(http.responseComplete());
   }
 }
+static void testHeaderTimeout() {
+  // A connected server that never answers fails at the header deadline.
+  reset({""});
+  FakeNet::holdOpen() = true;
+  {
+    freeink::SecureHttpClient http;
+    http.setTimeout(60000);
+    http.setHeaderTimeout(15000);
+    assert(http.begin("https://a/stats") && http.GET() == -1);
+    assert(!http.responseComplete() && fakeNow() == 15000);
+  }
+  // A partial status/header cannot extend the deadline.
+  reset({status + "Content-Length:"});
+  FakeNet::holdOpen() = true;
+  {
+    freeink::SecureHttpClient http;
+    http.setTimeout(60000);
+    http.setHeaderTimeout(15000);
+    assert(http.begin("https://a/stats") && http.GET() == -1);
+    assert(fakeNow() == 15000);
+  }
+  // Time spent sending a large upload does not count against the response.
+  reset({status + end});
+  FakeNet::writeDelay() = 20000;
+  {
+    freeink::SecureHttpClient http;
+    http.setTimeout(60000);
+    http.setHeaderTimeout(15000);
+    assert(http.begin("https://a/upload") && http.POST("history") == 200);
+    assert(http.responseComplete() && fakeNow() == 40000);
+  }
+  // Body streaming may exceed the old overall deadline.
+  reset({status + "Content-Length: 8192\r\n\r\n" + std::string(8192, 'x')});
+  {
+    freeink::SecureHttpClient http;
+    http.setTimeout(60000);
+    http.setHeaderTimeout(15000);
+    size_t received = 0;
+    assert(http.begin("https://a/stats"));
+    assert(http.GET([&](const uint8_t*, size_t n) {
+      received += n;
+      delay(20000);
+      return true;
+    }) == 200);
+    assert(http.responseComplete() && received == 8192 && fakeNow() == 80000);
+  }
+  // A stalled body keeps the original 60-second idle timeout.
+  reset({status + "Content-Length: 3\r\n\r\nok"});
+  FakeNet::holdOpen() = true;
+  {
+    freeink::SecureHttpClient http;
+    http.setTimeout(60000);
+    http.setHeaderTimeout(15000);
+    assert(http.begin("https://a/stats") && http.GET() == 200);
+    assert(!http.responseComplete() && fakeNow() == 60000);
+  }
+  // Without an explicit override, the existing header policy is unchanged.
+  reset({""});
+  FakeNet::holdOpen() = true;
+  {
+    freeink::SecureHttpClient http;
+    http.setTimeout(60000);
+    assert(http.begin("https://a/book") && http.GET() == -1);
+    assert(fakeNow() == 60000);
+  }
+  // Manual cancellation still takes priority.
+  reset({""});
+  FakeNet::holdOpen() = true;
+  {
+    freeink::SecureHttpClient http;
+    http.setTimeout(60000);
+    http.setHeaderTimeout(15000);
+    assert(http.begin("https://a/stats"));
+    assert(http.GET([](const uint8_t*, size_t) { return true; },
+                    [] { return fakeNow() >= 1000; }) == -1);
+    assert(http.aborted() && fakeNow() == 1000);
+  }
+}
 int main() {
   testUrls();
+  testHeaderTimeout();
   // Buffered cap includes CR, excludes LF, preserving the existing boundary.
   for (size_t n : {4094, 4095, 4096, 4097, 4173}) {
     check(status + field("X-Ordinary", n) + "\r\n" + end, n <= 4095);

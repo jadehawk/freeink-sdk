@@ -79,6 +79,9 @@ class SecureHttpClient {
     _insecure = false;
   }
   void setTimeout(uint32_t ms) { _timeoutMs = ms; }
+  // Bound response headers independently, starting after the request body is sent.
+  // Zero retains the normal socket timeout.
+  void setHeaderTimeout(uint32_t ms) { _headerTimeoutMs = ms; }
   // Progress reporting for response bodies (download meters). Called after
   // each delivered chunk with the running byte count; never called for
   // drained redirect bodies. Returning false aborts the transfer (reported
@@ -249,7 +252,7 @@ class SecureHttpClient {
       }
       if (_reserveFullRecord && _connHttps) _secure.reserveFullRecord();
 
-      const unsigned long headerDeadline = millis() + _timeoutMs;
+      const unsigned long headerDeadline = millis() + (_headerTimeoutMs ? _headerTimeoutMs : _timeoutMs);
       std::string line;
       size_t headerBytes = 0;
       bool skipped = false;
@@ -792,6 +795,7 @@ class SecureHttpClient {
   bool _callbackAborted = false;
   bool _aborted = false;
   uint32_t _timeoutMs = 15000;
+  uint32_t _headerTimeoutMs = 0;
   std::vector<std::string> _headers;
 };
 
