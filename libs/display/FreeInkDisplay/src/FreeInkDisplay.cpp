@@ -970,6 +970,7 @@ void FreeInkDisplay::displayGrayBuffer(bool turnOffScreen, const unsigned char* 
     return;
   }
   _driver->displayGray(_bus, frameBuffer, turnOffScreen, lut, factoryMode);
+  _refreshPending = _driver->grayRefreshInFlight();
 }
 
 void FreeInkDisplay::displayGrayCalibration(uint16_t customX, uint16_t customY, uint16_t customW, uint16_t customH) {
@@ -1184,7 +1185,9 @@ bool FreeInkDisplay::combinesGrayscaleBase() const { return grayscaleCapabilitie
 void FreeInkDisplay::cleanupGrayscaleBuffers(const uint8_t* bwBuffer) {
   cancelGrayscalePass();
   DisplayPmLock pmLock;
-  syncPendingAsync();
+  // A gray waveform still in flight is the driver's to finish: it waits only
+  // where its cleanup needs the bus, so the caller can render meanwhile.
+  if (!_driver->grayRefreshInFlight()) syncPendingAsync();
   if (!_inverted) {
     _driver->cleanupGrayscaleBuffers(_bus, bwBuffer);
   } else if (grayAllowed()) {
@@ -1315,13 +1318,33 @@ void FreeInkDisplay::setHoldPeriodicFullRefresh(bool hold) {
 void FreeInkDisplay::grayscaleRevert() {
   if (_inverted || !_driver) return;
   DisplayPmLock pmLock;
+  syncPendingAsync();
   _driver->grayscaleRevert(_bus, frameBuffer);
 }
 
 void FreeInkDisplay::setCustomLUT(bool enabled, const unsigned char* lutData) {
   if (!_driver) return;
   DisplayPmLock pmLock;
+  syncPendingAsync();
   _driver->setCustomLut(_bus, enabled, lutData);
+}
+
+void FreeInkDisplay::imageGrayLevels(uint8_t levels[4]) const {
+  if (_driver) {
+    _driver->imageGrayLevels(levels);
+    return;
+  }
+  levels[0] = 0;
+  levels[1] = 85;
+  levels[2] = 170;
+  levels[3] = 255;
+}
+
+void FreeInkDisplay::refreshVcom() {
+  if (!_driver) return;
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  _driver->refreshVcom(_bus);
 }
 
 void FreeInkDisplay::deepSleep() {

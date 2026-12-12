@@ -110,10 +110,17 @@ inline void* heap_caps_malloc(size_t n, int) {
   return malloc(n);
 }
 """)
-    # Auto-measure stand-in: what the controller read on a bench unit.
+    # Auto-measure stand-in: three recorded readings whose median is what the
+    # controller read on a bench unit; each refresh records one more.
     (root / "UcVcomFake.cpp").write_text("""#include "driver/UcVcom.h"
 namespace freeink {
-uint8_t ucMeasuredVcomDc(EpdBus&, uint8_t) { return 0x3c; }
+unsigned vcomRecords = 0;
+uint8_t ucVcomFromHistory(uint8_t) { return 0x3c; }
+bool ucRecordVcomReading(EpdBus&, ucvcom::Window window) {
+  if (window.minReading == ucvcom::A4_WINDOW.minReading && window.maxReading == ucvcom::A4_WINDOW.maxReading)
+    ++vcomRecords;
+  return true;
+}
 }
 """)
     exe = root / "test_uc8279c_a4"

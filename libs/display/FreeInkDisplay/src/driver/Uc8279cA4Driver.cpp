@@ -151,6 +151,13 @@ void Uc8279cA4Driver::loadFastLut(EpdBus& bus, const bool longToBlack) {
 // the black pre-clear; on hardware, light and white areas then showed charge
 // left by earlier screens. Record 0x21 (white) gets its last two white pulses
 // lengthened to 6 frames each (stock 0x81, 0x82).
+//
+// Both grays are a 12-frame black drive followed by short white pulses. Stock
+// dark gray (0x22) ends with 2 white frames, which barely lift a pixel out of
+// black: on hardware it measured at 0.01 of the way from black to white, so
+// dark gray and black looked the same. Dark gray gets 3 white frames, then 1
+// more after the pause (stock 0x82, 0x02); light gray (0x23) gets 3 frames in
+// its first pulse (stock 0x82). Measured on hardware: dark 0.34, light 0.66.
 void Uc8279cA4Driver::loadGrayLut(EpdBus& bus) {
   for (uint8_t i = 0; i < 5; ++i) {
     uint8_t record[A4_UC8279C_GRAY_RECORD_LENGTH];
@@ -159,6 +166,11 @@ void Uc8279cA4Driver::loadGrayLut(EpdBus& bus) {
       record[15] = 0x86;
       record[17] = 0x86;
     }
+    if (i == 2) {
+      record[9] = 0x83;
+      record[11] = 0x81;
+    }
+    if (i == 3) record[9] = 0x83;
     bus.cmdData(static_cast<uint8_t>(CMD_LUT_VCOM + i), record, sizeof(record));
   }
 }
@@ -225,8 +237,24 @@ void Uc8279cA4Driver::begin(EpdBus& bus) {
   hardwareReset(bus);
   initController(bus, Session::Bw);
   // Stock writes a fixed 0x32, which left static pages fuzzing on later panel
-  // batches. The controller's auto-measure read 0x39-0x3C on one such unit.
-  _vcom = ucMeasuredVcomDc(bus, DEFAULT_VCOM_DC);
+  // batches (the controller's auto-measure read 0x39-0x3C on one such unit).
+  // Wake never measures: it would delay the first paint by about 9 s.
+  _vcom = ucVcomFromHistory(STOCK_VCOM_DC);
+  bus.cmdData(CMD_VCOM_DC, &_vcom, 1);
+  _firstRefreshPending = true;
+}
+
+void Uc8279cA4Driver::refreshVcom(EpdBus& bus) {
+  // The measurement needs a freshly initialized controller (after a gray paint
+  // it reads 0x00), and leaves it in the state begin() does.
+  _redriveAfterGray = false;
+  _gray3HistoryValid = false;
+  _gray3Session = false;
+  _basePending = false;
+  hardwareReset(bus);
+  initController(bus, Session::Bw);
+  ucRecordVcomReading(bus, ucvcom::A4_WINDOW);
+  _vcom = ucVcomFromHistory(STOCK_VCOM_DC);
   bus.cmdData(CMD_VCOM_DC, &_vcom, 1);
   _firstRefreshPending = true;
 }

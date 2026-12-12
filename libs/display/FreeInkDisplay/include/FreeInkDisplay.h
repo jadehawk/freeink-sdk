@@ -343,6 +343,13 @@ class FreeInkDisplay {
 
   // Power management
   void deepSleep();
+  // Measures and records VCOM_DC on panels that support it (EEGO A4, and the
+  // UC8179/UC8279 panels of the Xteink X4 Pro and X4 Classic): about 9 s, and
+  // the image on screen is disturbed, so redraw afterwards.
+  void refreshVcom();
+  // How light the panel's four image gray levels look (black, dark, light,
+  // white; 0 = black, 255 = white). Even spacing when no driver is selected.
+  void imageGrayLevels(uint8_t levels[4]) const;
 
   // Optional hooks fired around long BUSY waits (~0.3-2 s per refresh), so host
   // firmware can apply its own power policy (e.g. reduce the CPU clock) for the

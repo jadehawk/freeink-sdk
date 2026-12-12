@@ -10,6 +10,7 @@
 #include "src/driver/Ssd1677Driver.h"
 #include "src/driver/Uc8179Driver.h"
 #include "src/driver/Uc8279X4Driver.h"
+#include "src/driver/UcVcom.h"
 #include "src/lut/Ssd1677Luts.h"
 #include "src/lut/X4ProTextAaLuts.h"
 #include "src/lut/X4ProImageLuts.h"
@@ -1115,6 +1116,10 @@ static void testOnePassText() {
       } else if (w.command == 0x12) ++activations;
     }
     assert(activations == 1 && d._isScreenOn == !off);
+    if constexpr (std::is_same_v<Driver, Uc8179Driver> || std::is_same_v<Driver, Uc8279X4Driver>) {
+      // Like stock, the page returns while its waveform runs; a power-off page blocks.
+      assert(d.grayRefreshInFlight() == !off);
+    }
     if constexpr (std::is_same_v<Driver, Ssd1677Driver>) {
       Bytes sentHigh(d._textAa.high(), d._textAa.high() + 48000);
       if (held) sentHigh[0] = 0x7f;  // the held page's codes, before high() became its white mask
@@ -1175,6 +1180,16 @@ static void testOnePassText() {
     bus.clear();
     d.cleanupGrayscaleBuffers(bus, base.data());
     for (const auto& w : bus.writes) assert(w.command != 0x12 && w.command != 0x20);
+    if constexpr (std::is_same_v<Driver, Uc8179Driver>) {
+      // UC8179 cleanup only flags the restore, so the waveform stays in flight.
+      assert(d.grayRefreshInFlight() == !off && bus.writes.empty());
+    } else if constexpr (std::is_same_v<Driver, Uc8279X4Driver>) {
+      assert(!d.grayRefreshInFlight());  // its cleanup writes RAM, so it waited first
+    }
+    const unsigned waitsBefore = bus.waits;
+    d.displayFinish(bus, base.data());
+    assert(!d.grayRefreshInFlight());
+    if constexpr (std::is_same_v<Driver, Uc8179Driver>) assert(bus.waits == waitsBefore + (off ? 0 : 1));
   }
   d.setReaderRefresh(false);
   bus.clear();
@@ -1614,6 +1629,40 @@ static void testGray16Image() {
 }
 
 // Stock 26120701's text-page VCOM_DC from the panel's default.
+namespace freeink {
+extern uint8_t vcomHistory;
+extern unsigned vcomRecords;
+extern uint8_t vcomWindowMin, vcomWindowMax;
+}
+
+// X4 Pro / X4 Classic: wake uses the recorded median (stock 0x14 without one)
+// and never measures; refreshVcom records one reading in the X4 window.
+template <typename Driver>
+static void testX4VcomHistory() {
+  const auto board = BoardConfig::ACTIVE.board;
+  EpdBus bus;
+  Driver driver;
+  vcomRecords = 0;
+  vcomHistory = 0;
+  driver.begin(bus);
+  assert(driver._vcomDc == 0x14 && vcomRecords == 0);
+  vcomHistory = 0x16;
+  driver.begin(bus);
+  assert(driver._vcomDc == 0x16 && vcomRecords == 0);
+  vcomHistory = 0x18;
+  driver.refreshVcom(bus);
+  assert(vcomRecords == 1 && driver._vcomDc == 0x18 && driver._isScreenOn);
+  assert(vcomWindowMin == ucvcom::X4_WINDOW.minReading && vcomWindowMax == ucvcom::X4_WINDOW.maxReading);
+  // Other boards on these drivers keep the fixed value and never measure.
+  BoardConfig::ACTIVE.board = BoardConfig::Board::XteinkX4;
+  driver.begin(bus);
+  driver.refreshVcom(bus);
+  assert(vcomRecords == 1 && driver._vcomDc == 0x14);
+  BoardConfig::ACTIVE.board = board;
+  vcomHistory = 0;
+  free(driver._grayBase);
+}
+
 static void testTextVcom() {
   assert(TextPagePolicy::textVcom(0x14) == 0x04);
   assert(TextPagePolicy::textVcom(0x15) == 0x05);
@@ -1734,6 +1783,8 @@ int main(int argc, char** argv) {
     testTextAaAllocationFailure<Ssd1677Driver>();
     testTextAaAllocationFailure<Uc8179Driver>();
     testTextAaAllocationFailure<Uc8279X4Driver>();
+    testX4VcomHistory<Uc8179Driver>();
+    testX4VcomHistory<Uc8279X4Driver>();
     for (uint8_t variant : {0x02, 0x03, 0x67, 0x68, 0x69, 0x41, 0x42}) {
       BoardConfig::ACTIVE.displayControllerVariant = variant;
       testOnePassText<Uc8279X4Driver>();

@@ -307,6 +307,9 @@ void Uc8279X4Driver::begin(EpdBus& bus) {
   _redriveAfterGray = false;
   bus.reset(50);
   initController(bus);
+  // Panels differ: the median of the recorded readings (refreshVcom), stock
+  // 0x14 until three exist. Wake never measures: it takes about 9 s.
+  _vcomDc = _s3Stock ? ucVcomFromHistory(VCOM_FALLBACK) : VCOM_FALLBACK;
   // Framebuffer-sized scratch for the grayscale absolute-plane fold (SPIRAM;
   // falls back to a plain malloc). If it can't be had, copyGrayscale* degrade to
   // the raw-plane fallback path.
@@ -405,11 +408,6 @@ void Uc8279X4Driver::powerOnIfNeeded(EpdBus& bus, const char* tag, bool keepVcom
     bus.waitBusy(tag);
     _isScreenOn = true;
     _vcomDefault = false;
-    if (_s3Stock && !_vcomMeasured) {
-      // Panels differ; the first power-on measures it (cached in NVS).
-      _vcomDc = ucMeasuredVcomDc(bus, VCOM_FALLBACK);
-      _vcomMeasured = true;
-    }
   }
   if (_s3Stock && !_vcomDefault && !keepVcom) {
     bus.cmd(CMD_VCOM_DC);
@@ -578,6 +576,7 @@ void Uc8279X4Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t
 }
 
 void Uc8279X4Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
+  finishTextPage(bus);
   if (!_pendingRefresh) return;
   _pendingRefresh = false;
 
@@ -607,6 +606,16 @@ void Uc8279X4Driver::requestResync(uint8_t settlePasses) {
 }
 
 void Uc8279X4Driver::skipInitialResync() { _needFullClear = false; }
+
+// Measured on an X4 Classic with a gray chart through the sleep image path:
+// dark and light gray at about 0.17 and 0.49 of the way from black to white.
+// UC8279 X4 Pros use the same controller and take the same levels.
+void Uc8279X4Driver::imageGrayLevels(uint8_t levels[4]) const {
+  levels[0] = 0;
+  levels[1] = 43;
+  levels[2] = 125;
+  levels[3] = 255;
+}
 
 void Uc8279X4Driver::deepSleep(EpdBus& bus) {
   _textAa.invalidate();
@@ -783,8 +792,8 @@ void Uc8279X4Driver::displayTextPage(EpdBus& bus, bool turnOff) {
   bus.data(_cfg.psr0);
   bus.data(psr1());
   bus.cmd(CMD_DISPLAY_REFRESH);
-  bus.waitRefreshComplete("UC8279 one-pass text AA");
-  if (bus.isBusy()) { _textAa.invalidate(); _needFullClear = true; return; }
+  // Like stock, update the charge history while the waveform runs and return;
+  // displayFinish() waits it out. A failed refresh discards the history.
   _grayRefreshedOnce = true;
   int doses[4];
   textProfileDoses(profile, doses);
@@ -793,10 +802,23 @@ void Uc8279X4Driver::displayTextPage(EpdBus& bus, bool turnOff) {
   _needFullClear = false;
   _oldPlaneValid = false;
   _redriveAfterGray = true;
+  _pendingText = true;
+  // A page that powers the panel off stays blocking.
   if (turnOff) {
+    finishTextPage(bus);
     bus.cmd(CMD_POWER_OFF);
     bus.waitBusy("text AA power off");
     _isScreenOn = false;
+  }
+}
+
+void Uc8279X4Driver::finishTextPage(EpdBus& bus) {
+  if (!_pendingText) return;
+  _pendingText = false;
+  bus.waitRefreshComplete("UC8279 one-pass text AA");
+  if (bus.isBusy()) {
+    _textAa.invalidate();
+    _needFullClear = true;
   }
 }
 
@@ -996,6 +1018,7 @@ void Uc8279X4Driver::runGrayscalePrecondition(EpdBus& bus) {
 }
 
 void Uc8279X4Driver::cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) {
+  finishTextPage(bus);  // every branch writes the bus
   if (_textAa.active()) {
     // A skipped AA pass still owes the caller its deferred B/W page.
     display(bus, bw ? bw : _textAa.base(), nullptr, RefreshMode::Fast, true);
@@ -1043,6 +1066,17 @@ static const Uc8279X4Config& uc8279X4ActiveConfig() {
 PanelDriver& uc8279X4Driver() {
   static Uc8279X4Driver instance(uc8279X4ActiveConfig());
   return instance;
+}
+
+void Uc8279X4Driver::refreshVcom(EpdBus& bus) {
+  if (!_s3Stock) return;
+  // The measurement needs a freshly reset, powered controller; begin() leaves
+  // the driver as after a reset, with a full clean owed to the next paint.
+  begin(bus);
+  powerOnIfNeeded(bus, " 8279x4_vcom_PON");
+  ucRecordVcomReading(bus, ucvcom::X4_WINDOW);
+  _vcomDc = ucVcomFromHistory(VCOM_FALLBACK);
+  _vcomDefault = false;
 }
 
 }  // namespace freeink
