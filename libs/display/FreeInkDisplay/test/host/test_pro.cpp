@@ -89,9 +89,8 @@ static void testStream(bool reverse, unsigned gateOffset) {
 
 static void testSsd() {
   const auto b = frame(33);
-  // X4 Pro and X4 Classic page turns activate the preloaded table (0xcc).
-  const bool turns = BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro || BoardConfig::isX4Classic();
-  const uint8_t fastSeq = turns ? 0xcc : 0xfc;
+  // Outside the reader a fast refresh is the plain OTP one on every board.
+  const uint8_t fastSeq = 0xfc;
   for (auto mode : {RefreshMode::Full, RefreshMode::Half, RefreshMode::Fast}) {
     EpdBus bus;
     Ssd1677Driver d;
@@ -863,6 +862,30 @@ static void testOnePage() {
   assert(!driver._isScreenOn && !driver._pendingPowerOff);
 }
 
+static void testUc8179Progress() {
+  Uc8179Driver d;
+  EpdBus bus;
+  d.begin(bus);
+  Bytes page(48000, 0xff);
+  page[0] = 0;
+  d.display(bus, page.data(), nullptr, RefreshMode::Full, false);
+  Bytes held = {0, 10, 0, 0, 0, 1};
+  held.resize(42);
+  for (int tick = 0; tick < 3; ++tick) {
+    bus.clear();
+    page[50] ^= 0x80;
+    d.displayWindow(bus, page.data(), nullptr, 400, 0, 8, 1, false);
+    assert(lastPlane(bus, 0x21) == held && lastPlane(bus, 0x24) == held);
+    assert(lastPlane(bus, 0x22)[0] == 0xAA && lastPlane(bus, 0x23)[0] == 0x55);
+    assert(lastPlane(bus, 0x10) == lastPlane(bus, 0x13));
+    assert(lastRegister(bus, 0x00) & 0x20);
+  }
+  bus.clear();
+  d.display(bus, page.data(), nullptr, RefreshMode::Fast, false);
+  assert(!(lastRegister(bus, 0x00) & 0x20));
+  free(d._grayBase);
+}
+
 static void testDeferredGrayBase() {
   Uc8179Driver blocking, deferred;
   EpdBus first, second;
@@ -1128,11 +1151,13 @@ static void testOnePassText() {
       Bytes sentHigh(d._textAa.high(), d._textAa.high() + 48000);
       if (held) sentHigh[0] = 0x7f;  // the held page's codes, before high() became its white mask
       assert(lastPlane(bus, 0x24) == sentHigh);
-      // Licorice on X4 Pro uploads the stock hold row on whole-page updates.
+      // X4 Pro uploads the hold row on whole-page updates: the stock normal
+      // table there (the Full ran before the reader), whose hold row is empty.
+      const unsigned char* table = d._stockTextPages ? kTextSsd1677Normal : d._textLut;
       const Bytes lut = lastPlane(bus, 0x32);
       for (unsigned i = 10; i < 20; ++i)
-        assert(lut[i] == (x4Pro ? d._textLut[i] : 0));
-      assert(lut[0] == d._textLut[0] && lut[20] == d._textLut[20]);
+        assert(lut[i] == (x4Pro ? table[i] : 0));
+      assert(lut[0] == table[0] && lut[20] == table[20]);
       assert(lastPlane(bus, 0x26) == Bytes(d._textAa.low(), d._textAa.low() + 48000));
     } else {
       const unsigned row = std::is_same_v<Driver, Uc8179Driver> ? 479 : 120;
@@ -1150,9 +1175,10 @@ static void testOnePassText() {
         }
         assert(panelSettings == 2);
         // No voltage block any more, on any vendor id; the shared profiles go
-        // up as they are (the Full GC ran before the reader, so both are normal pages).
+        // up as they are. ZHX starts clean even after a separate B/W refresh.
         for (const auto& w : bus.writes) assert(w.command != 0x01);
-        const auto* bank = kTextUc8279Normal;
+        const bool initialClean = !off && BoardConfig::ACTIVE.displayControllerVariant == 0x68;
+        const auto* bank = initialClean ? kTextUc8279Clean : kTextUc8279Normal;
         for (unsigned r = 0; r < 5; ++r) assert(lastPlane(bus, 0x20 + r) == Bytes(bank + r * 49, bank + r * 49 + 49));
       }
     }
@@ -1283,6 +1309,31 @@ static void testStockTextPolicy() {
       const Bytes& vcom = lastPlane(bus, 0x20);
       if (profile == kTextUc8279First) return vcom[2] == 0x03;
       if (profile == kTextUc8279Clean) return lastPlane(bus, 0x21)[0] == 0x55 && lastPlane(bus, 0x21)[6] == 0xAA;
+      if (BoardConfig::isX4Pro()) {
+        // The Pro starts new strokes a frame early relative to the erase.
+        // Decode the actual banks, including the second group's last white frame.
+        const bool periodic = profile == kTextUc8279Periodic;
+        const unsigned frames = periodic ? 20 : 19;
+        const char* expected[] = {"....................", ".WWWWWWWWWWWWWWWWWW.",
+                                  periodic ? "......WW............" : "....................",
+                                  "BBBBBW..............", "BBBBBBBBBBBBBBBBBB.."};
+        for (unsigned r = 0; r < 5; ++r) {
+          const auto& lut = lastPlane(bus, 0x20 + r);
+          unsigned pos = 0;
+          for (unsigned g = 0; g < 42; g += 6) {
+            for (unsigned j = 0; j < lut[g + 5]; ++j) {
+              for (unsigned phase = 0; phase < 4; ++phase) {
+                const auto level = (lut[g] >> (6 - 2 * phase)) & 3;
+                for (unsigned n = 0; n < lut[g + 1 + phase]; ++n) {
+                  if (pos >= frames || expected[r][pos++] != ".BW?"[level]) return false;
+                }
+              }
+            }
+          }
+          if (pos != frames) return false;
+        }
+        return true;
+      }
       if (profile == kTextUc8279Periodic) return vcom[2] == 0x02 && vcom[7] == 0x02 && lastPlane(bus, 0x22)[0] == 0x20;
       return vcom[2] == 0x02 && vcom[7] == 0x01 && lastPlane(bus, 0x22)[0] == 0x00;
     } else {
@@ -1293,18 +1344,20 @@ static void testStockTextPolicy() {
   };
   const unsigned row = uc8179 ? 479 : 120;  // controller row of source row 0
 
-  // First page: an OTP GC (fallback Full), then the first-page waveform at 0x14.
+  const bool zhx = !uc8179 && BoardConfig::ACTIVE.displayControllerVariant == 0x68;
+  const auto* periodic = zhx ? kTextUc8279Normal : kTextUc8279Periodic;
   page(RefreshMode::Full);
-  assert(refreshes() == 2 && uploaded(kTextUc8279First) && vcomAtRefresh() == 0x14);
+  assert(refreshes() == 2 && uploaded(zhx ? kTextUc8279Clean : kTextUc8279First) && vcomAtRefresh() == 0x14);
   // Normal pages: VCOM_DC 0x04 and black that stays black held (code 10).
   for (int i = 0; i < 3; ++i) {
     page(RefreshMode::Fast);
     assert(refreshes() == 1 && uploaded(kTextUc8279Normal) && vcomAtRefresh() == 0x04);
     assert((lastPlane(bus, 0x13)[row * 100] & 0x80) && !(lastPlane(bus, 0x10)[row * 100] & 0x80));
   }
-  // Fourth page since the first: periodic.
+  // On 0x68 the fourth turn should still hold the unchanged black pixel.
   page(RefreshMode::Fast);
-  assert(uploaded(kTextUc8279Periodic) && vcomAtRefresh() == 0x04);
+  assert(uploaded(periodic) && vcomAtRefresh() == 0x04);
+  if (zhx) assert((lastPlane(bus, 0x13)[row * 100] & 0x80) && !(lastPlane(bus, 0x10)[row * 100] & 0x80));
   // A B/W refresh restores the default VCOM_DC before it runs.
   d.setReaderRefresh(false);
   bus.clear();
@@ -1317,9 +1370,9 @@ static void testStockTextPolicy() {
   page(RefreshMode::Half);
   assert(refreshes() == 1 && uploaded(kTextUc8279Clean) && vcomAtRefresh() == 0x14);
   if constexpr (!uc8179) assert(lastRegister(bus, 0x50) == 0x97);
-  // The page after the clean pass is periodic.
+  // The same periodic policy applies immediately after a clean pass.
   page(RefreshMode::Fast);
-  assert(uploaded(kTextUc8279Periodic));
+  assert(uploaded(periodic));
   if constexpr (!uc8179) assert(lastRegister(bus, 0x50) == 0xD7);
   // Doses are stock's: first phase of each group only.
   int doses[4];
@@ -1444,9 +1497,31 @@ static void testUc8279X4LeavingReaderHalf() {
   for (size_t i = 0; i < half.size(); ++i) assert(fast[i].command == half[i].command && fast[i].bytes == half[i].bytes);
 }
 
+// A fast turn must keep the previous page until refresh, then sync the new one.
+template <class Driver>
+static void checkReaderTurns(Driver& d, EpdBus& bus, const Bytes& a, const Bytes& b) {
+  for (const auto* page : {&b, &b, &a}) {
+    bus.clear();
+    d.display(bus, page->data(), nullptr, RefreshMode::Fast, false);
+    bool partial = false, refreshed = false;
+    for (const auto& w : bus.writes) {
+      if (w.command == 0x91) partial = true;
+      if (w.command == 0x12) {
+        assert(partial && !refreshed);
+        refreshed = true;
+      }
+      if (w.command == 0x10) assert(refreshed);
+    }
+    const auto& target = lastPlane(bus, 0x13);
+    assert(refreshed && target == lastPlane(bus, 0x10));
+    const unsigned offset = std::is_same_v<Driver, Uc8179Driver> ? 47900 : 12000;
+    assert(target.size() == 60000 && std::equal(page->begin(), page->begin() + 100, target.begin() + offset));
+  }
+}
+
 // The old plane never claims a transition that does not happen: Half and Full
 // seed it white, also right after a Direct gray image, with one refresh each.
-// Reader page turns run stock's tables, which drive only pixels that change.
+// Pro and Classic use turn tables except on 0x68, which uses built-in DU.
 static void testUc8279X4OldPlaneAndReaderTurn() {
   const auto board = BoardConfig::ACTIVE.board;
   Uc8279X4Driver d;
@@ -1490,7 +1565,7 @@ static void testUc8279X4OldPlaneAndReaderTurn() {
   bus.clear();
   d.display(bus, a.data(), nullptr, RefreshMode::Fast, false);
   assert(count(0x12) == 1 && count(0x91) == 1);
-  if (stock) {
+  if (stock && BoardConfig::ACTIVE.displayControllerVariant != 0x68) {
     for (uint8_t reg = 0x20; reg <= 0x24; ++reg) assert(count(reg) == 1 && lastPlane(bus, reg).size() == 49);
     const Bytes& toWhite = lastPlane(bus, 0x22);
     const Bytes& toBlack = lastPlane(bus, 0x23);
@@ -1500,9 +1575,10 @@ static void testUc8279X4OldPlaneAndReaderTurn() {
       for (const uint8_t v : lastPlane(bus, reg)) assert((v >> 6) == 0);
     assert(lastRegister(bus, 0x00) & 0x20);
   } else {
-    assert(count(0x22) == 0 && !(lastRegister(bus, 0x00) & 0x20));
+    for (uint8_t reg = 0x20; reg <= 0x24; ++reg) assert(count(reg) == 0);
+    assert(!(lastRegister(bus, 0x00) & 0x20));
   }
-  // Outside the reader a fast refresh keeps the OTP waveform.
+  checkReaderTurns(d, bus, a, b);
   d.setReaderRefresh(false);
   bus.clear();
   d.display(bus, b.data(), nullptr, RefreshMode::Fast, false);
@@ -1564,6 +1640,7 @@ static void testUc8179OldPlaneAndReaderTurn() {
   } else {
     assert(count(0x22) == 0 && !(lastRegister(bus, 0x00) & 0x20));
   }
+  checkReaderTurns(d, bus, a, b);
   d.setReaderRefresh(false);
   bus.clear();
   d.display(bus, b.data(), nullptr, RefreshMode::Fast, false);
@@ -1595,6 +1672,12 @@ static void testSsd1677StockTurn() {
     return bus.writes.front().bytes;
   };
   d.display(bus, a.data(), nullptr, RefreshMode::Half, false);
+  // Outside the reader a fast refresh is the plain OTP one on every board.
+  bus.clear();
+  d.display(bus, a.data(), nullptr, RefreshMode::Fast, false);
+  assert(activations() == Bytes({0xfc}));
+  d.display(bus, a.data(), nullptr, RefreshMode::Half, false);
+  d.setReaderRefresh(true);
   bus.clear();
   d.display(bus, b.data(), nullptr, RefreshMode::Fast, false);
   if (!turns) {
@@ -1613,6 +1696,15 @@ static void testSsd1677StockTurn() {
   d.display(bus, b.data(), nullptr, RefreshMode::Fast, false);
   assert(activations() == Bytes({0xb8, 0xcc}));
   assert(lastPlane(bus, 0x24) == Bytes(48000, 0x00) && lastPlane(bus, 0x26) == Bytes(48000, 0x00));
+  // Leaving the reader: the RAM gets the shown frame back and the UI refresh
+  // is the plain OTP one.
+  d.setReaderRefresh(false);
+  bus.clear();
+  d.display(bus, a.data(), nullptr, RefreshMode::Fast, false);
+  assert(first(0x24) == b && first(0x26) == b && activations() == Bytes({0xfc}));
+  d.setReaderRefresh(true);
+  bus.clear();
+  d.display(bus, b.data(), nullptr, RefreshMode::Fast, false);
   // A windowed refresh reads the RAM as the previous frame.
   bus.clear();
   d.displayWindow(bus, a.data(), nullptr, 0, 0, 8, 8, false);
@@ -1630,6 +1722,63 @@ static void testSsd1677StockTurn() {
   bus.clear();
   d.display(bus, a.data(), nullptr, RefreshMode::Fast, false);
   assert(activations() == Bytes({0xf8, 0xcc}));
+}
+
+// SSD1677 text pages on X4 Pro, as stock firmware 26120902 runs them: the
+// table per page, unchanged black and gray held on normal pages, and the clean
+// pass in place of a clean refresh asked for inside the reader.
+static void testSsd1677StockTextPages() {
+  Ssd1677Driver d;
+  EpdBus bus;
+  d.begin(bus);
+  if (!d._stockTextPages) return;
+  Bytes base(48000, 0xff), lsb(48000, 0), msb(48000, 0);
+  base[0] = 0x7f;  // pixel 0 black on every page
+  lsb[0] = 0x40;   // pixel 1 gray on every page
+  d.setReaderRefresh(true);
+  const auto page = [&](RefreshMode fallback) {
+    bus.clear();
+    d.beginGrayscale(bus, base.data(), GrayscaleMode::Overlay, fallback, false);
+    d.copyGrayscaleLsb(bus, lsb.data());
+    d.copyGrayscaleMsb(bus, msb.data());
+    d.displayGray(bus, base.data(), false, nullptr, false);
+    assert(d._textAa.onPanel());
+    d.cleanupGrayscaleBuffers(bus, base.data());
+  };
+  const auto uploaded = [&](const uint8_t* table) {
+    return lastPlane(bus, 0x32) == Bytes(table, table + 105) && lastRegister(bus, 0x2c) == table[109];
+  };
+  const auto activations = [&] {
+    unsigned n = 0;
+    for (const auto& w : bus.writes) n += w.command == 0x20;
+    return n;
+  };
+  // Codes (0x24, 0x26) of the first two pixels: 10 holds, 00 black, 01 gray.
+  const auto codes = [&] {
+    return (lastPlane(bus, 0x24)[0] & 0xc0) << 8 | (lastPlane(bus, 0x26)[0] & 0xc0);
+  };
+  // Into the reader: an OTP clean, power back on, then the first-page table
+  // with everything driven.
+  page(RefreshMode::Half);
+  assert(activations() == 3 && uploaded(kTextSsd1677First));
+  assert(codes() == 0x0040);
+  // Normal pages hold the black and the gray that stay.
+  for (int i = 0; i < 3; ++i) {
+    page(RefreshMode::Fast);
+    assert(activations() == 1 && uploaded(kTextSsd1677Normal));
+    assert(codes() == 0xc000);
+  }
+  // Fourth page since the first: periodic, which drives them again.
+  page(RefreshMode::Fast);
+  assert(uploaded(kTextSsd1677Periodic));
+  assert(codes() == 0x0040);
+  // A clean asked for inside the reader is the clean pass: no OTP refresh.
+  page(RefreshMode::Half);
+  assert(activations() == 1 && uploaded(kTextSsd1677Clean));
+  assert(codes() == 0x0040);
+  // The page after the clean pass is periodic.
+  page(RefreshMode::Fast);
+  assert(uploaded(kTextSsd1677Periodic));
 }
 
 // SSD1677 cleanup leaves text selectors in RED. The next text page overwrites
@@ -1961,20 +2110,36 @@ int main(int argc, char** argv) {
   testLegacyTextStrips<Uc8179Driver>();
   testLegacyTextStrips<Uc8279X4Driver>();
   testTextAaCharge();
+  for (auto board : {BoardConfig::Board::XteinkX4, BoardConfig::Board::XteinkX4Pro, BoardConfig::Board::XteinkX4Classic}) {
+    BoardConfig::ACTIVE.board = board;
+    BoardConfig::ACTIVE.displayControllerVariant = 0;
+    testSsd1677StockTurn();
+    for (uint8_t id : {0x00, 0x01, 0x40}) {
+      BoardConfig::ACTIVE.displayControllerVariant = id;
+      testUc8179OldPlaneAndReaderTurn();
+    }
+    for (uint8_t id : {0x00, 0x02, 0x03, 0x41, 0x42, 0x67, 0x68, 0x69}) {
+      BoardConfig::ACTIVE.displayControllerVariant = id;
+      testUc8279X4OldPlaneAndReaderTurn();
+    }
+  }
+  BoardConfig::ACTIVE.displayControllerVariant = 0;
   for (auto board : {BoardConfig::Board::XteinkX4Pro, BoardConfig::Board::XteinkX4Classic}) {
     BoardConfig::ACTIVE.board = board;
     testOnePassText<Ssd1677Driver>();
     testSsd1677DeferredTextRestore();
-    testSsd1677StockTurn();
+    testSsd1677StockTextPages();
     testSsd1677BlackPulseTextRestore();
     testOnePassText<Uc8179Driver>();
     testUc8179ClearsRecentInk();
     testUc8179DeferredTextRestore();
     testStockTextPolicy<Uc8179Driver>();
-    testStockTextPolicy<Uc8279X4Driver>();
+    for (uint8_t id : {0x02, 0x68}) {
+      BoardConfig::ACTIVE.displayControllerVariant = id;
+      testStockTextPolicy<Uc8279X4Driver>();
+    }
+    BoardConfig::ACTIVE.displayControllerVariant = 0;
     testUc8279X4LeavingReaderHalf();
-    testUc8279X4OldPlaneAndReaderTurn();
-    testUc8179OldPlaneAndReaderTurn();
     testTextAaAllocationFailure<Ssd1677Driver>();
     testTextAaAllocationFailure<Uc8179Driver>();
     testTextAaAllocationFailure<Uc8279X4Driver>();
@@ -1986,6 +2151,7 @@ int main(int argc, char** argv) {
     }
   }
   BoardConfig::ACTIVE.board = BoardConfig::Board::XteinkX4Pro;
+  testUc8179Progress();
   testDeferredGrayBase();
   testDeferredGrayFacadeUsesCurrentDrawFrame();
   testGrayscaleWindowBounds();
