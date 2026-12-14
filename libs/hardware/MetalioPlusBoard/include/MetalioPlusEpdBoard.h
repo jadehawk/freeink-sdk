@@ -26,6 +26,7 @@ const EpdBoardDefinition& epdBoard();
 
 // True after the last epd_poweron() brought the TPS65185 rails up.
 bool panelPowerGood();
+int activeVcomMv();
 
 // Experimental kickback diagnostics. Call only with panel rails on, drive a
 // NULL waveform between prepare/start and while polling. Always power off

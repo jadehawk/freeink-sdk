@@ -38,6 +38,10 @@ class EpdiyDriver : public PanelDriver {
   void deepSleep(EpdBus& bus) override;
   // Diagnostic only: median of three raw kickback measurements, not an operating VCOM.
   int measureVcomKickback();
+  int measuredVcomMv() const;
+  int activeVcomMv() const;
+  bool canApplyMeasuredVcom() const;
+  bool setExperimentalVcom(bool apply);
   void display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
 
   GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const override {

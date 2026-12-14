@@ -348,6 +348,10 @@ class FreeInkDisplay {
   // the image on screen is disturbed, so redraw afterwards.
   void refreshVcom();
   int measureVcomKickback();  // Metalio Plus experimental diagnostic; -1 on failure
+  int measuredVcomMv() const;
+  int activeVcomMv() const;
+  bool canApplyMeasuredVcom() const;
+  bool setExperimentalVcom(bool apply);
   // How light the panel's four image gray levels look (black, dark, light,
   // white; 0 = black, 255 = white). Even spacing when no driver is selected.
   void imageGrayLevels(uint8_t levels[4]) const;

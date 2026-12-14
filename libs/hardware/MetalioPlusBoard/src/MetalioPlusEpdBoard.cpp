@@ -233,6 +233,14 @@ bool powerOnOnce(epd_ctrl_state_t* state) {
     return false;
   }
 
+  if (vcomMv != DEFAULT_VCOM_MV) {
+    uint8_t lo = 0, hi = 0;
+    if (!tpsRead(TPS_VCOM1, lo) || !tpsRead(TPS_VCOM2, hi) ||
+        static_cast<unsigned>(lo | ((hi & 1u) << 8)) != vcomCode || (hi & 0xE0)) {
+      ESP_LOGE(TAG, "Experimental VCOM register readback failed");
+      return false;
+    }
+  }
   state->ep_sth = true;
   const epd_ctrl_state_t sthMask = {.ep_sth = true};
   boardSetCtrl(state, &sthMask);
@@ -299,6 +307,7 @@ const EpdBoardDefinition BOARD = {
 const EpdBoardDefinition& epdBoard() { return BOARD; }
 
 bool panelPowerGood() { return tpsOk; }
+int activeVcomMv() { return vcomMv; }
 
 bool prepareVcomKickback() {
   if (!tpsOk || vcomDiagnostic) return false;

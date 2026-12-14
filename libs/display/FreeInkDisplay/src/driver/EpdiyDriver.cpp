@@ -5,6 +5,11 @@
 #if FREEINK_DRIVER_EPDIY
 #include <MetalioPlusEpdBoard.h>
 #include <esp_heap_caps.h>
+#include <esp_attr.h>
+#include <esp_sleep.h>
+#include <esp_system.h>
+#include <esp_task_wdt.h>
+#include <algorithm>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -35,6 +40,48 @@ namespace freeink {
 namespace {
 
 constexpr const char* TAG = "epdiy_drv";
+
+// Conservative trial bounds based on this unit's measurements, not a
+// manufacturer's panel rating. Never write the PMIC PROG bit or flash.
+constexpr int kDefaultVcom = metalioplus::DEFAULT_VCOM_MV;
+constexpr int kVcomSamples = 5;
+constexpr uint32_t kVcomMagic = 0x56434D32u;
+struct VcomTrial { uint32_t magic; int active; int measured; int eligible; uint32_t check; };
+RTC_NOINIT_ATTR VcomTrial g_retainedVcom;
+VcomTrial g_vcom{0, kDefaultVcom, -1, 0, 0};
+bool trialVoltage(int mv) { return mv >= 1180 && mv <= kDefaultVcom && mv % 10 == 0; }
+uint32_t trialCheck(const VcomTrial& s) {
+  return kVcomMagic ^ static_cast<uint32_t>(s.active) ^ (static_cast<uint32_t>(s.measured) << 8) ^
+         (static_cast<uint32_t>(s.eligible) << 24);
+}
+bool validTrial(const VcomTrial& s) {
+  return s.magic == kVcomMagic && s.check == trialCheck(s) && trialVoltage(s.active) &&
+         (s.measured == -1 || (s.measured > 0 && s.measured < 5110 && s.measured % 10 == 0)) &&
+         (s.eligible == 0 || (s.eligible == 1 && trialVoltage(s.measured)));
+}
+void retainVcomTrial() {
+  g_vcom.magic = kVcomMagic;
+  g_vcom.check = trialCheck(g_vcom);
+  g_retainedVcom = g_vcom;
+}
+void restoreVcomTrial() {
+  const bool wake = esp_reset_reason() == ESP_RST_DEEPSLEEP &&
+                    esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED;
+  g_vcom = wake && validTrial(g_retainedVcom) ? g_retainedVcom : VcomTrial{0, kDefaultVcom, -1, 0, 0};
+  retainVcomTrial();
+  epd_set_vcom(g_vcom.active);
+  LOG_INF(TAG, "VCOM boot: active %d mV, measured %d mV, deep sleep wake %d", g_vcom.active, g_vcom.measured, wake);
+}
+void vcomFeedWatchdog() {
+  if (esp_task_wdt_status(nullptr) == ESP_OK) esp_task_wdt_reset();
+}
+void vcomSettle() {
+  // The rails and VCOM are off throughout this interval.
+  for (int i = 0; i < 20; ++i) {
+    vcomFeedWatchdog();
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
 
 EpdiyHighlevelState g_hl;
 bool g_started = false;
@@ -186,6 +233,16 @@ void drawFront(Draw how) {
     epd_poweron();
     g_powered = true;
   }
+  if (!metalioplus::panelPowerGood() && metalioplus::activeVcomMv() != kDefaultVcom) {
+    LOG_ERR(TAG, "Trial VCOM power/readback failed; restoring default");
+    powerOffLocked();
+    epd_set_vcom(kDefaultVcom);
+    g_vcom.active = kDefaultVcom;
+    g_vcom.eligible = 0;
+    retainVcomTrial();
+    epd_poweron();
+    g_powered = true;
+  }
   const int64_t poweredUs = esp_timer_get_time();
   if (!metalioplus::panelPowerGood()) {
     LOG_ERR(TAG, "panel power failed; frame not drawn");
@@ -286,7 +343,7 @@ void EpdiyDriver::begin(EpdBus& bus) {
   // EPD_LUT_64K selects the S31 pixel-pair lookup; the 1K lookup underruns the
   // LCD stream on this panel (see libs/display/Epdiy/NOTICE.md).
   epd_init(&metalioplus::epdBoard(), &E0470A14_AF, EPD_LUT_64K);
-  epd_set_vcom(metalioplus::DEFAULT_VCOM_MV);
+  restoreVcomTrial();
   epd_set_rotation(EPD_ROT_LANDSCAPE);
   my_waveform_init();
   g_hl = epd_hl_init(&MY_WAVEFORM);
@@ -299,11 +356,38 @@ void EpdiyDriver::begin(EpdBus& bus) {
   g_firstFrameAllPixels = true;
 }
 
+int EpdiyDriver::measuredVcomMv() const { return g_vcom.measured; }
+int EpdiyDriver::activeVcomMv() const { return metalioplus::activeVcomMv(); }
+bool EpdiyDriver::canApplyMeasuredVcom() const { return g_vcom.eligible && trialVoltage(g_vcom.measured); }
+
+bool EpdiyDriver::setExperimentalVcom(bool apply) {
+  if (!g_started || !g_powerLock || (apply && !canApplyMeasuredVcom())) return false;
+  xSemaphoreTake(g_powerLock, portMAX_DELAY);
+  const int wanted = apply ? g_vcom.measured : kDefaultVcom;
+  powerOffLocked();
+  epd_set_vcom(wanted);
+  epd_poweron();
+  g_powered = true;
+  const bool ok = metalioplus::panelPowerGood();
+  powerOffLocked();
+  if (!ok) {
+    epd_set_vcom(kDefaultVcom);
+    g_vcom.eligible = 0;
+  }
+  g_vcom.active = metalioplus::activeVcomMv();
+  retainVcomTrial();
+  g_resyncPending = true;
+  g_glassMatchesFront = false;
+  LOG_INF(TAG, "VCOM trial: requested %d mV, active %d mV, power verification %d", wanted, g_vcom.active, ok);
+  xSemaphoreGive(g_powerLock);
+  return ok;
+}
+
 int EpdiyDriver::measureVcomKickback() {
   if (!g_started || !g_powerLock || !g_powerOffTimer) return -1;
   xSemaphoreTake(g_powerLock, portMAX_DELAY);
   powerOffLocked();
-  int readings[3] = {};
+  int readings[kVcomSamples] = {};
   bool ok = true;
   // The EPDiy NULL LUT drives no pixel transitions. Full-screen, no diff
   // masks or phase trimming: even unchanged pixels must be clocked.
@@ -312,7 +396,9 @@ int EpdiyDriver::measureVcomKickback() {
                          static_cast<EpdDrawMode>(MODE_DU | MODE_PACKING_2PPB | PREVIOUSLY_WHITE),
                          25, nullptr, nullptr, &epdiy_NULL) == EPD_DRAW_SUCCESS;
   };
-  for (int i = 0; i < 3 && ok; ++i) {
+  for (int i = 0; i < kVcomSamples && ok; ++i) {
+    if (i) vcomSettle();
+    vcomFeedWatchdog();
     epd_poweron();
     g_powered = true;
     // Start each acquisition from a white panel for comparability. Clear
@@ -322,26 +408,35 @@ int EpdiyDriver::measureVcomKickback() {
     const int64_t started = esp_timer_get_time();
     int result = 0;
     while (ok && result == 0 && esp_timer_get_time() - started < 3000000) {
+      vcomFeedWatchdog();
       ok = nullFrame();
       if (ok) result = metalioplus::pollVcomKickback(readings[i]);
       if (result < 0) ok = false;
     }
     ok = ok && result == 1;
     powerOffLocked();  // includes HiZ/register cleanup on every exit
-    if (ok) LOG_INF(TAG, "VCOM diagnostic raw kickback %d/3: %d mV", i + 1, readings[i]);
+    if (ok) LOG_INF(TAG, "VCOM diagnostic raw kickback %d/%d: %d mV", i + 1, kVcomSamples, readings[i]);
   }
   // The glass may have changed during measurement; next paint must resync.
   g_resyncPending = true;
   g_glassMatchesFront = false;
-  xSemaphoreGive(g_powerLock);
   if (!ok) {
-    LOG_ERR(TAG, "VCOM diagnostic failed; operating VCOM remains %d mV", metalioplus::DEFAULT_VCOM_MV);
+    g_vcom.measured = -1;
+    g_vcom.eligible = 0;
+    retainVcomTrial();
+    xSemaphoreGive(g_powerLock);
+    LOG_ERR(TAG, "VCOM diagnostic failed; operating VCOM remains %d mV", metalioplus::activeVcomMv());
     return -1;
   }
-  const int a = readings[0], b = readings[1], c = readings[2];
-  const int median = a > b ? (b > c ? b : (a > c ? c : a)) : (a > c ? a : (b > c ? c : b));
-  LOG_INF(TAG, "VCOM raw kickback median %d mV (not applied); operating VCOM %d mV", median,
-          metalioplus::DEFAULT_VCOM_MV);
+  std::sort(readings, readings + kVcomSamples);
+  const int median = readings[kVcomSamples / 2];
+  g_vcom.measured = median;
+  g_vcom.eligible = trialVoltage(readings[0]) && trialVoltage(readings[kVcomSamples-1]) &&
+                    readings[kVcomSamples-1] - readings[0] <= 10;
+  retainVcomTrial();
+  xSemaphoreGive(g_powerLock);
+  LOG_INF(TAG, "VCOM raw kickback median %d mV (not applied); operating VCOM %d mV; spread %d mV; eligible %d", median,
+          metalioplus::activeVcomMv(), readings[kVcomSamples-1]-readings[0], g_vcom.eligible);
   return median;
 }
 

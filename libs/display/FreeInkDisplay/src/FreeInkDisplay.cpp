@@ -1362,6 +1362,36 @@ int FreeInkDisplay::measureVcomKickback() {
 #endif
 }
 
+int FreeInkDisplay::measuredVcomMv() const {
+#if FREEINK_DRIVER_EPDIY
+  if (_driver == &epdiyDriver()) return static_cast<EpdiyDriver&>(epdiyDriver()).measuredVcomMv();
+#endif
+  return -1;
+}
+int FreeInkDisplay::activeVcomMv() const {
+#if FREEINK_DRIVER_EPDIY
+  if (_driver == &epdiyDriver()) return static_cast<EpdiyDriver&>(epdiyDriver()).activeVcomMv();
+#endif
+  return -1;
+}
+bool FreeInkDisplay::canApplyMeasuredVcom() const {
+#if FREEINK_DRIVER_EPDIY
+  if (_driver == &epdiyDriver()) return static_cast<EpdiyDriver&>(epdiyDriver()).canApplyMeasuredVcom();
+#endif
+  return false;
+}
+bool FreeInkDisplay::setExperimentalVcom(bool apply) {
+#if FREEINK_DRIVER_EPDIY
+  if (_driver != &epdiyDriver()) return false;
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  return static_cast<EpdiyDriver&>(epdiyDriver()).setExperimentalVcom(apply);
+#else
+  (void)apply;
+  return false;
+#endif
+}
+
 void FreeInkDisplay::refreshVcom() {
   if (!_driver) return;
   DisplayPmLock pmLock;

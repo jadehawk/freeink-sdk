@@ -1,25 +1,37 @@
 #!/usr/bin/env python3
-"""Run production diagnostic control flow against a fake panel/PMIC."""
+"""Exercise production VCOM sampling, apply/reset and RTC restore with fake hardware."""
 from pathlib import Path
 import subprocess
 import tempfile
 
 source = (Path(__file__).resolve().parents[2] / "src/driver/EpdiyDriver.cpp").read_text()
-a = source.index("int EpdiyDriver::measureVcomKickback()")
-b = source.index("void EpdiyDriver::requestResync", a)
+a = source.index("constexpr int kDefaultVcom")
+b = source.index("EpdiyHighlevelState g_hl;", a)
+c = source.index("int EpdiyDriver::measuredVcomMv()")
+d = source.index("void EpdiyDriver::requestResync", c)
 code = r'''
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#define RTC_NOINIT_ATTR
+#define LOG_INF(...) do {} while(0)
+#define LOG_ERR(...) do {} while(0)
 static bool g_started = true, g_powered = false, g_resyncPending, g_glassMatchesFront = true;
 static int g_powerLock = 1, g_powerOffTimer = 1;
-static constexpr int portMAX_DELAY = 0;
-static bool locked = false;
-static int powerOns, powerOffs, draws, polls, sample, failAt, failMode;
+static constexpr int portMAX_DELAY = 0, ESP_OK = 0, ESP_RST_DEEPSLEEP = 1, ESP_SLEEP_WAKEUP_UNDEFINED = 0;
+static bool locked = false, applyFault = false;
+static int powerOns, powerOffs, draws, polls, sample, failAt, failMode, delayMs, feedCount;
+static int resetReason, wakeCause, selectedMv = 1200;
+static int readings[] = {1190, 1180, 1180, 1190, 1180};
 static int64_t clockUs;
-static constexpr char TAG[] = "test";
-#define LOG_INF(...) do { std::printf(__VA_ARGS__); } while(0)
-#define LOG_ERR(...) do { std::printf(__VA_ARGS__); } while(0)
+static int esp_reset_reason() { return resetReason; }
+static int esp_sleep_get_wakeup_cause() { return wakeCause; }
+static int esp_task_wdt_status(void*) { return ESP_OK; }
+static void esp_task_wdt_reset() { ++feedCount; }
+static int pdMS_TO_TICKS(int ms) { return ms; }
+static void vTaskDelay(int ms) { assert(locked && !g_powered); delayMs += ms; }
+static void epd_set_vcom(int mv) { assert(!g_powered); selectedMv = mv; }
 static void xSemaphoreTake(int, int) { assert(!locked); locked = true; }
 static void xSemaphoreGive(int) { assert(locked); locked = false; }
 static void powerOffLocked() { assert(locked); if (g_powered) ++powerOffs; g_powered = false; }
@@ -42,34 +54,67 @@ static int epd_draw_base(EpdRect, const uint8_t*, EpdRect, EpdDrawMode mode, int
 }
 namespace metalioplus {
 constexpr int DEFAULT_VCOM_MV = 1200;
-bool panelPowerGood() { return !(sample == failAt && failMode == 1); }
+int activeVcomMv() { return selectedMv; }
+bool panelPowerGood() { return !applyFault && !(sample == failAt && failMode == 1); }
 bool prepareVcomKickback() { return true; }
 bool startVcomKickback() { return true; }
 int pollVcomKickback(int& mv) {
     ++polls;
     if (sample == failAt && failMode == 3) return -1;
     if (sample == failAt && failMode == 4) return 0;
-    const int values[] = {390, 510, 420};
-    mv = values[sample - 1];
+    assert(sample >= 1 && sample <= 5);
+    mv = readings[sample - 1];
     return 1;
 }
 }
-struct EpdiyDriver { int measureVcomKickback(); };
-'''.replace('std::printf(__VA_ARGS__)', '(void)TAG') + source[a:b] + r'''
+struct EpdiyDriver {
+    int measureVcomKickback();
+    int measuredVcomMv() const;
+    int activeVcomMv() const;
+    bool canApplyMeasuredVcom() const;
+    bool setExperimentalVcom(bool);
+};
+''' + source[a:b] + source[c:d] + r'''
+static void counters() { powerOns = powerOffs = draws = polls = delayMs = 0; }
 int main() {
     EpdiyDriver d;
-    assert(d.measureVcomKickback() == 420);
-    assert(powerOns == 3 && powerOffs == 3 && draws == 6 && polls == 3);
-    assert(!locked && !g_powered && g_resyncPending && !g_glassMatchesFront);
+    restoreVcomTrial();
+    assert(d.activeVcomMv() == 1200 && d.measuredVcomMv() == -1 && !d.canApplyMeasuredVcom());
+    assert(!d.setExperimentalVcom(true));
+    assert(d.measureVcomKickback() == 1180 && d.canApplyMeasuredVcom());
+    assert(powerOns == 5 && powerOffs == 5 && draws == 10 && polls == 5 && delayMs == 8000);
+    assert(!locked && !g_powered && g_resyncPending && !g_glassMatchesFront && feedCount > 80);
+    assert(d.activeVcomMv() == 1200);
+    assert(d.setExperimentalVcom(true) && d.activeVcomMv() == 1180);
+    assert(validTrial(g_retainedVcom));
+    resetReason = ESP_RST_DEEPSLEEP; wakeCause = 2;
+    selectedMv = 1200; restoreVcomTrial();
+    assert(d.activeVcomMv() == 1180 && d.measuredVcomMv() == 1180);
+    assert(d.setExperimentalVcom(false) && d.activeVcomMv() == 1200);
+    assert(d.setExperimentalVcom(true));
+    resetReason = 0; restoreVcomTrial();
+    assert(d.activeVcomMv() == 1200 && !d.canApplyMeasuredVcom());
+    counters(); assert(d.measureVcomKickback() == 1180);
+    assert(d.setExperimentalVcom(true));
+    g_retainedVcom.check ^= 1; resetReason = ESP_RST_DEEPSLEEP; restoreVcomTrial();
+    assert(d.activeVcomMv() == 1200 && !d.canApplyMeasuredVcom());
+    counters(); assert(d.measureVcomKickback() == 1180);
+    applyFault = true;
+    assert(!d.setExperimentalVcom(true) && d.activeVcomMv() == 1200 && !d.canApplyMeasuredVcom());
+    applyFault = false;
+    counters(); readings[0] = 1170;
+    assert(d.measureVcomKickback() == 1180 && !d.canApplyMeasuredVcom());
+    readings[0] = 1200; counters();
+    assert(d.measureVcomKickback() == 1180 && !d.canApplyMeasuredVcom());
+    readings[0] = 1190;
     for (int mode = 1; mode <= 4; ++mode) {
-        powerOns = powerOffs = draws = polls = 0;
-        failAt = 2; failMode = mode;
-        assert(d.measureVcomKickback() == -1);
-        assert(powerOns == 2 && powerOffs == 2 && !g_powered && !locked);
+        counters(); failAt = 2; failMode = mode;
+        assert(d.measureVcomKickback() == -1 && !d.canApplyMeasuredVcom());
+        assert(powerOns == 2 && powerOffs == 2 && delayMs == 2000 && !g_powered && !locked);
     }
     g_started = false;
     assert(d.measureVcomKickback() == -1);
-    puts("VCOM diagnostic median, timeout, failure and power-off policy passed");
+    puts("Five spaced samples, bounds, apply/reset, RTC validation, timeout and power-off passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="epdiy-vcom-") as tmp:
