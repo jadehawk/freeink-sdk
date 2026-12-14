@@ -23,6 +23,11 @@ constexpr const char* TAG = "metalioplus";
 constexpr uint8_t TPS_ENABLE = 0x01;
 constexpr uint8_t TPS_VCOM1 = 0x03;
 constexpr uint8_t TPS_VCOM2 = 0x04;
+constexpr uint8_t TPS_INT1 = 0x07;
+constexpr uint8_t TPS_INT2 = 0x08;
+constexpr uint8_t TPS_VCOM_HIZ = 0x20;
+constexpr uint8_t TPS_VCOM_ACQ = 0x80;
+constexpr uint8_t TPS_ACQC = 0x02;
 constexpr uint8_t TPS_UPSEQ0 = 0x09;
 constexpr uint8_t TPS_UPSEQ1 = 0x0A;
 constexpr uint8_t TPS_PG = 0x0F;
@@ -53,6 +58,7 @@ constexpr gpio_num_t BUS_PINS[] = {PIN_DATA[0], PIN_DATA[1], PIN_DATA[2], PIN_DA
 
 bool expanderOk = false;
 bool tpsOk = false;
+bool vcomDiagnostic = false;
 int vcomMv = DEFAULT_VCOM_MV;
 // Requested TPS65185 control lines; written by boardSetCtrl().
 bool tpsWakeup = false;
@@ -172,6 +178,16 @@ void boardPowerOff(epd_ctrl_state_t* state) {
   tpsPwrup = false;
   boardSetCtrl(state, &mask);
   delay(1);
+  if (vcomDiagnostic) {
+    // VCOM_CTRL and PWRUP are low: discard acquired register values before
+    // entering sleep. Never assert PROG (bit 6).
+    const unsigned code = static_cast<unsigned>(vcomMv) / 10;
+    const bool restoredLo = tpsWrite(TPS_VCOM1, code & 0xFF);
+    const bool restoredHi = tpsWrite(TPS_VCOM2, (code >> 8) & 1);
+    if (!restoredLo || !restoredHi)
+      ESP_LOGE(TAG, "VCOM diagnostic register restore failed; cycling WAKEUP");
+    vcomDiagnostic = false;
+  }
   tpsWakeup = false;
   boardSetCtrl(state, &mask);
   tpsOk = false;
@@ -283,6 +299,35 @@ const EpdBoardDefinition BOARD = {
 const EpdBoardDefinition& epdBoard() { return BOARD; }
 
 bool panelPowerGood() { return tpsOk; }
+
+bool prepareVcomKickback() {
+  if (!tpsOk || vcomDiagnostic) return false;
+  vcomDiagnostic = true;  // cleanup required even if an I2C write fails
+  uint8_t hi = 0, status = 0;
+  return tpsRead(TPS_VCOM2, hi) &&
+         tpsWrite(TPS_VCOM2, TPS_VCOM_HIZ | (hi & 0x07)) &&
+         tpsRead(TPS_VCOM2, hi) && (hi & TPS_VCOM_HIZ) &&
+         tpsRead(TPS_INT1, status) && !(status & 0x7C) &&
+         tpsRead(TPS_INT2, status) && !(status & 0xFE);
+}
+
+bool startVcomKickback() {
+  uint8_t hi = 0, status = 0;
+  return vcomDiagnostic && tpsRead(TPS_INT1, status) && !(status & 0x7C) &&
+         tpsRead(TPS_VCOM2, hi) && (hi & TPS_VCOM_HIZ) &&
+         tpsWrite(TPS_VCOM2, TPS_VCOM_ACQ | TPS_VCOM_HIZ | (hi & 0x07));
+}
+
+int pollVcomKickback(int& mv) {
+  uint8_t status = 0, faults = 0, lo = 0, hi = 0;
+  if (!vcomDiagnostic || !tpsRead(TPS_INT1, status) || (status & 0x7C) ||
+      !tpsRead(TPS_INT2, faults) || (faults & 0xFE)) return -1;
+  if (!(status & TPS_ACQC)) return 0;
+  if (!tpsRead(TPS_VCOM1, lo) || !tpsRead(TPS_VCOM2, hi) ||
+      (hi & TPS_VCOM_ACQ) || !(hi & TPS_VCOM_HIZ)) return -1;
+  mv = (lo | ((hi & 1) << 8)) * 10;
+  return mv > 0 && mv < 5110 ? 1 : -1;
+}
 
 }  // namespace metalioplus
 }  // namespace freeink

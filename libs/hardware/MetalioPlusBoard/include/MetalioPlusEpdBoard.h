@@ -27,5 +27,13 @@ const EpdBoardDefinition& epdBoard();
 // True after the last epd_poweron() brought the TPS65185 rails up.
 bool panelPowerGood();
 
+// Experimental kickback diagnostics. Call only with panel rails on, drive a
+// NULL waveform between prepare/start and while polling. Always power off
+// afterwards; no result is applied or written to nonvolatile memory.
+bool prepareVcomKickback();
+bool startVcomKickback();
+// -1 = error, 0 = pending, 1 = complete (millivolt magnitude in mv).
+int pollVcomKickback(int& mv);
+
 }  // namespace metalioplus
 }  // namespace freeink

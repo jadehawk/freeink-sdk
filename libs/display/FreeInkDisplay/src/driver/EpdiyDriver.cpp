@@ -25,6 +25,7 @@ extern "C" {
 #include <epd_highlevel.h>
 #include <epdiy.h>
 #include <waveforms/my_waveform.h>
+extern const EpdWaveform epdiy_NULL;
 }
 #endif
 
@@ -296,6 +297,52 @@ void EpdiyDriver::begin(EpdBus& bus) {
   // black and back.
   epd_hl_set_all_white(&g_hl);
   g_firstFrameAllPixels = true;
+}
+
+int EpdiyDriver::measureVcomKickback() {
+  if (!g_started || !g_powerLock || !g_powerOffTimer) return -1;
+  xSemaphoreTake(g_powerLock, portMAX_DELAY);
+  powerOffLocked();
+  int readings[3] = {};
+  bool ok = true;
+  // The EPDiy NULL LUT drives no pixel transitions. Full-screen, no diff
+  // masks or phase trimming: even unchanged pixels must be clocked.
+  const auto nullFrame = []() {
+    return epd_draw_base(epd_full_screen(), g_hl.front_fb, epd_full_screen(),
+                         static_cast<EpdDrawMode>(MODE_DU | MODE_PACKING_2PPB | PREVIOUSLY_WHITE),
+                         25, nullptr, nullptr, &epdiy_NULL) == EPD_DRAW_SUCCESS;
+  };
+  for (int i = 0; i < 3 && ok; ++i) {
+    epd_poweron();
+    g_powered = true;
+    // Start each acquisition from a white panel for comparability. Clear
+    // with normal VCOM before floating the common electrode.
+    ok = metalioplus::panelPowerGood() && epd_clear_once_checked() == EPD_DRAW_SUCCESS &&
+         metalioplus::prepareVcomKickback() && nullFrame() && metalioplus::startVcomKickback();
+    const int64_t started = esp_timer_get_time();
+    int result = 0;
+    while (ok && result == 0 && esp_timer_get_time() - started < 3000000) {
+      ok = nullFrame();
+      if (ok) result = metalioplus::pollVcomKickback(readings[i]);
+      if (result < 0) ok = false;
+    }
+    ok = ok && result == 1;
+    powerOffLocked();  // includes HiZ/register cleanup on every exit
+    if (ok) LOG_INF(TAG, "VCOM diagnostic raw kickback %d/3: %d mV", i + 1, readings[i]);
+  }
+  // The glass may have changed during measurement; next paint must resync.
+  g_resyncPending = true;
+  g_glassMatchesFront = false;
+  xSemaphoreGive(g_powerLock);
+  if (!ok) {
+    LOG_ERR(TAG, "VCOM diagnostic failed; operating VCOM remains %d mV", metalioplus::DEFAULT_VCOM_MV);
+    return -1;
+  }
+  const int a = readings[0], b = readings[1], c = readings[2];
+  const int median = a > b ? (b > c ? b : (a > c ? c : a)) : (a > c ? a : (b > c ? c : b));
+  LOG_INF(TAG, "VCOM raw kickback median %d mV (not applied); operating VCOM %d mV", median,
+          metalioplus::DEFAULT_VCOM_MV);
+  return median;
 }
 
 void EpdiyDriver::requestResync(uint8_t settlePasses) {

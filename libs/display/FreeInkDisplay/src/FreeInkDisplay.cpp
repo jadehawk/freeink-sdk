@@ -1351,6 +1351,17 @@ void FreeInkDisplay::imageGrayLevels(uint8_t levels[4]) const {
   levels[3] = 255;
 }
 
+int FreeInkDisplay::measureVcomKickback() {
+#if FREEINK_DRIVER_EPDIY
+  if (_driver != &epdiyDriver()) return -1;
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  return static_cast<EpdiyDriver&>(epdiyDriver()).measureVcomKickback();
+#else
+  return -1;
+#endif
+}
+
 void FreeInkDisplay::refreshVcom() {
   if (!_driver) return;
   DisplayPmLock pmLock;
