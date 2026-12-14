@@ -352,6 +352,9 @@ class FreeInkDisplay {
   int activeVcomMv() const;
   bool canApplyMeasuredVcom() const;
   bool setExperimentalVcom(bool apply);
+  void configureVcomTrialStorage(bool (*load)(int&, int&, int&, uint32_t&),
+                                 bool (*save)(int, int, int, uint32_t));
+  bool vcomTrialSaved() const;
   // How light the panel's four image gray levels look (black, dark, light,
   // white; 0 = black, 255 = white). Even spacing when no driver is selected.
   void imageGrayLevels(uint8_t levels[4]) const;

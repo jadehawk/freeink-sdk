@@ -5,9 +5,6 @@
 #if FREEINK_DRIVER_EPDIY
 #include <MetalioPlusEpdBoard.h>
 #include <esp_heap_caps.h>
-#include <esp_attr.h>
-#include <esp_sleep.h>
-#include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <algorithm>
 #include <esp_log.h>
@@ -47,7 +44,9 @@ constexpr int kDefaultVcom = metalioplus::DEFAULT_VCOM_MV;
 constexpr int kVcomSamples = 5;
 constexpr uint32_t kVcomMagic = 0x56434D32u;
 struct VcomTrial { uint32_t magic; int active; int measured; int eligible; uint32_t check; };
-RTC_NOINIT_ATTR VcomTrial g_retainedVcom;
+bool (*g_loadTrial)(int&, int&, int&, uint32_t&) = nullptr;
+bool (*g_saveTrial)(int, int, int, uint32_t) = nullptr;
+bool g_trialSaved = false;
 VcomTrial g_vcom{0, kDefaultVcom, -1, 0, 0};
 bool trialVoltage(int mv) { return mv >= 1180 && mv <= kDefaultVcom && mv % 10 == 0; }
 uint32_t trialCheck(const VcomTrial& s) {
@@ -59,18 +58,20 @@ bool validTrial(const VcomTrial& s) {
          (s.measured == -1 || (s.measured > 0 && s.measured < 5110 && s.measured % 10 == 0)) &&
          (s.eligible == 0 || (s.eligible == 1 && trialVoltage(s.measured)));
 }
-void retainVcomTrial() {
+bool persistVcomTrial() {
   g_vcom.magic = kVcomMagic;
   g_vcom.check = trialCheck(g_vcom);
-  g_retainedVcom = g_vcom;
+  g_trialSaved = g_saveTrial && g_saveTrial(g_vcom.active, g_vcom.measured, g_vcom.eligible, g_vcom.check);
+  if (!g_trialSaved) LOG_ERR(TAG, "VCOM trial SD save failed");
+  return g_trialSaved;
 }
 void restoreVcomTrial() {
-  const bool wake = esp_reset_reason() == ESP_RST_DEEPSLEEP &&
-                    esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED;
-  g_vcom = wake && validTrial(g_retainedVcom) ? g_retainedVcom : VcomTrial{0, kDefaultVcom, -1, 0, 0};
-  retainVcomTrial();
+  VcomTrial saved{kVcomMagic, kDefaultVcom, -1, 0, 0};
+  g_trialSaved = g_loadTrial && g_loadTrial(saved.active, saved.measured, saved.eligible, saved.check) && validTrial(saved);
+  g_vcom = g_trialSaved ? saved : VcomTrial{0, kDefaultVcom, -1, 0, 0};
   epd_set_vcom(g_vcom.active);
-  LOG_INF(TAG, "VCOM boot: active %d mV, measured %d mV, deep sleep wake %d", g_vcom.active, g_vcom.measured, wake);
+  LOG_INF(TAG, "VCOM boot: active %d mV, measured %d mV, SD record %s", g_vcom.active, g_vcom.measured,
+          g_trialSaved ? "valid" : "missing/invalid");
 }
 void vcomFeedWatchdog() {
   if (esp_task_wdt_status(nullptr) == ESP_OK) esp_task_wdt_reset();
@@ -239,7 +240,7 @@ void drawFront(Draw how) {
     epd_set_vcom(kDefaultVcom);
     g_vcom.active = kDefaultVcom;
     g_vcom.eligible = 0;
-    retainVcomTrial();
+    persistVcomTrial();
     epd_poweron();
     g_powered = true;
   }
@@ -358,6 +359,12 @@ void EpdiyDriver::begin(EpdBus& bus) {
 
 int EpdiyDriver::measuredVcomMv() const { return g_vcom.measured; }
 int EpdiyDriver::activeVcomMv() const { return metalioplus::activeVcomMv(); }
+void EpdiyDriver::configureVcomTrialStorage(bool (*load)(int&, int&, int&, uint32_t&),
+                                               bool (*save)(int, int, int, uint32_t)) {
+  g_loadTrial = load;
+  g_saveTrial = save;
+}
+bool EpdiyDriver::vcomTrialSaved() const { return g_trialSaved; }
 bool EpdiyDriver::canApplyMeasuredVcom() const { return g_vcom.eligible && trialVoltage(g_vcom.measured); }
 
 bool EpdiyDriver::setExperimentalVcom(bool apply) {
@@ -375,12 +382,17 @@ bool EpdiyDriver::setExperimentalVcom(bool apply) {
     g_vcom.eligible = 0;
   }
   g_vcom.active = metalioplus::activeVcomMv();
-  retainVcomTrial();
+  const bool saved = persistVcomTrial();
+  if (!saved && apply) {
+    epd_set_vcom(kDefaultVcom);
+    g_vcom.active = kDefaultVcom;
+    persistVcomTrial();
+  }
   g_resyncPending = true;
   g_glassMatchesFront = false;
   LOG_INF(TAG, "VCOM trial: requested %d mV, active %d mV, power verification %d", wanted, g_vcom.active, ok);
   xSemaphoreGive(g_powerLock);
-  return ok;
+  return ok && saved;
 }
 
 int EpdiyDriver::measureVcomKickback() {
@@ -423,7 +435,7 @@ int EpdiyDriver::measureVcomKickback() {
   if (!ok) {
     g_vcom.measured = -1;
     g_vcom.eligible = 0;
-    retainVcomTrial();
+    persistVcomTrial();
     xSemaphoreGive(g_powerLock);
     LOG_ERR(TAG, "VCOM diagnostic failed; operating VCOM remains %d mV", metalioplus::activeVcomMv());
     return -1;
@@ -433,7 +445,7 @@ int EpdiyDriver::measureVcomKickback() {
   g_vcom.measured = median;
   g_vcom.eligible = trialVoltage(readings[0]) && trialVoltage(readings[kVcomSamples-1]) &&
                     readings[kVcomSamples-1] - readings[0] <= 10;
-  retainVcomTrial();
+  persistVcomTrial();
   xSemaphoreGive(g_powerLock);
   LOG_INF(TAG, "VCOM raw kickback median %d mV (not applied); operating VCOM %d mV; spread %d mV; eligible %d", median,
           metalioplus::activeVcomMv(), readings[kVcomSamples-1]-readings[0], g_vcom.eligible);

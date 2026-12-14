@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise production VCOM sampling, apply/reset and RTC restore with fake hardware."""
+"""Exercise production VCOM sampling, apply/reset and SD restore with fake hardware."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -14,19 +14,27 @@ code = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
-#define RTC_NOINIT_ATTR
 #define LOG_INF(...) do {} while(0)
 #define LOG_ERR(...) do {} while(0)
 static bool g_started = true, g_powered = false, g_resyncPending, g_glassMatchesFront = true;
 static int g_powerLock = 1, g_powerOffTimer = 1;
-static constexpr int portMAX_DELAY = 0, ESP_OK = 0, ESP_RST_DEEPSLEEP = 1, ESP_SLEEP_WAKEUP_UNDEFINED = 0;
+static constexpr int portMAX_DELAY = 0, ESP_OK = 0;
 static bool locked = false, applyFault = false;
 static int powerOns, powerOffs, draws, polls, sample, failAt, failMode, delayMs, feedCount;
-static int resetReason, wakeCause, selectedMv = 1200;
+static int selectedMv = 1200;
+static bool sdPresent = false, saveFault = false;
+static int sdActive, sdMeasured, sdEligible;
+static uint32_t sdCheck;
+static bool loadTrial(int& a, int& m, int& e, uint32_t& c) {
+    if (!sdPresent) return false;
+    a = sdActive; m = sdMeasured; e = sdEligible; c = sdCheck; return true;
+}
+static bool saveTrial(int a, int m, int e, uint32_t c) {
+    if (saveFault) { sdPresent = false; return false; }
+    sdPresent = true; sdActive = a; sdMeasured = m; sdEligible = e; sdCheck = c; return true;
+}
 static int readings[] = {1190, 1180, 1180, 1190, 1180};
 static int64_t clockUs;
-static int esp_reset_reason() { return resetReason; }
-static int esp_sleep_get_wakeup_cause() { return wakeCause; }
 static int esp_task_wdt_status(void*) { return ESP_OK; }
 static void esp_task_wdt_reset() { ++feedCount; }
 static int pdMS_TO_TICKS(int ms) { return ms; }
@@ -73,11 +81,14 @@ struct EpdiyDriver {
     int activeVcomMv() const;
     bool canApplyMeasuredVcom() const;
     bool setExperimentalVcom(bool);
+    void configureVcomTrialStorage(bool (*)(int&, int&, int&, uint32_t&), bool (*)(int, int, int, uint32_t));
+    bool vcomTrialSaved() const;
 };
 ''' + source[a:b] + source[c:d] + r'''
 static void counters() { powerOns = powerOffs = draws = polls = delayMs = 0; }
 int main() {
     EpdiyDriver d;
+    d.configureVcomTrialStorage(loadTrial, saveTrial);
     restoreVcomTrial();
     assert(d.activeVcomMv() == 1200 && d.measuredVcomMv() == -1 && !d.canApplyMeasuredVcom());
     assert(!d.setExperimentalVcom(true));
@@ -86,18 +97,23 @@ int main() {
     assert(!locked && !g_powered && g_resyncPending && !g_glassMatchesFront && feedCount > 80);
     assert(d.activeVcomMv() == 1200);
     assert(d.setExperimentalVcom(true) && d.activeVcomMv() == 1180);
-    assert(validTrial(g_retainedVcom));
-    resetReason = ESP_RST_DEEPSLEEP; wakeCause = 2;
+    assert(d.vcomTrialSaved() && sdPresent && sdActive == 1180);
     selectedMv = 1200; restoreVcomTrial();
     assert(d.activeVcomMv() == 1180 && d.measuredVcomMv() == 1180);
     assert(d.setExperimentalVcom(false) && d.activeVcomMv() == 1200);
+    restoreVcomTrial(); assert(d.activeVcomMv() == 1200 && d.canApplyMeasuredVcom());
     assert(d.setExperimentalVcom(true));
-    resetReason = 0; restoreVcomTrial();
+    sdPresent = false; restoreVcomTrial();
     assert(d.activeVcomMv() == 1200 && !d.canApplyMeasuredVcom());
     counters(); assert(d.measureVcomKickback() == 1180);
     assert(d.setExperimentalVcom(true));
-    g_retainedVcom.check ^= 1; resetReason = ESP_RST_DEEPSLEEP; restoreVcomTrial();
+    sdCheck ^= 1; restoreVcomTrial();
     assert(d.activeVcomMv() == 1200 && !d.canApplyMeasuredVcom());
+    counters(); assert(d.measureVcomKickback() == 1180);
+    saveFault = true;
+    assert(!d.setExperimentalVcom(true) && d.activeVcomMv() == 1200 && !d.vcomTrialSaved());
+    restoreVcomTrial(); assert(d.activeVcomMv() == 1200 && !d.canApplyMeasuredVcom());
+    saveFault = false;
     counters(); assert(d.measureVcomKickback() == 1180);
     applyFault = true;
     assert(!d.setExperimentalVcom(true) && d.activeVcomMv() == 1200 && !d.canApplyMeasuredVcom());
@@ -114,7 +130,7 @@ int main() {
     }
     g_started = false;
     assert(d.measureVcomKickback() == -1);
-    puts("Five spaced samples, bounds, apply/reset, RTC validation, timeout and power-off passed");
+    puts("Five spaced samples, bounds, apply/reset, SD restore, invalid checksum, missing file, save failure, timeout and power-off passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="epdiy-vcom-") as tmp:

@@ -42,6 +42,9 @@ class EpdiyDriver : public PanelDriver {
   int activeVcomMv() const;
   bool canApplyMeasuredVcom() const;
   bool setExperimentalVcom(bool apply);
+  void configureVcomTrialStorage(bool (*load)(int&, int&, int&, uint32_t&),
+                                 bool (*save)(int, int, int, uint32_t));
+  bool vcomTrialSaved() const;
   void display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
 
   GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const override {

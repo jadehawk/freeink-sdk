@@ -1392,6 +1392,22 @@ bool FreeInkDisplay::setExperimentalVcom(bool apply) {
 #endif
 }
 
+void FreeInkDisplay::configureVcomTrialStorage(bool (*load)(int&, int&, int&, uint32_t&),
+                                                bool (*save)(int, int, int, uint32_t)) {
+#if FREEINK_DRIVER_EPDIY
+  static_cast<EpdiyDriver&>(epdiyDriver()).configureVcomTrialStorage(load, save);
+#else
+  (void)load;
+  (void)save;
+#endif
+}
+bool FreeInkDisplay::vcomTrialSaved() const {
+#if FREEINK_DRIVER_EPDIY
+  if (_driver == &epdiyDriver()) return static_cast<EpdiyDriver&>(epdiyDriver()).vcomTrialSaved();
+#endif
+  return false;
+}
+
 void FreeInkDisplay::refreshVcom() {
   if (!_driver) return;
   DisplayPmLock pmLock;
