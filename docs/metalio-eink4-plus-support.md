@@ -35,11 +35,13 @@ Serial/JTAG, so no PHY handoff is needed: while the drive is up, GPIO36 (the
 ANA_SW analog switch) is driven low to route the USB-C port to the OTG PHY, and
 high again afterwards, as the vendor does.
 
-Experimental local speaker playback is supported via AudioManager (16 kHz, 16-bit PCM WAV).
-Tone and SD WAV playback have been verified on hardware after cold boot.
-Warm-reset recovery is pending physical validation. Bluetooth headphone pairing, microphone capture,
-the 4G modem and the camera connector are not supported yet. The charger is left as the hardware
-configures it.
+Experimental local speaker playback is supported via AudioManager (16 kHz, 16-bit PCM).
+Tone, SD WAV, MP3 and AAC-LC audiobook playback and guarded warm-reset recovery have
+been verified on Metalio Plus hardware. The experimental headphone path uses the
+external module's transmitter mode, not the ESP Bluetooth stack; its UART protocol
+and speaker isolation have host coverage, but physical headphone playback is pending.
+Microphone capture, the 4G modem and the camera connector are not supported yet.
+The charger is left as the hardware configures it.
 
 ## Pins
 
@@ -79,7 +81,30 @@ then returns to sleep and waits 120 ms. Only then does it cut P1.4 with the
 vendor's three-second motor discharge, restore and verify the shared rail,
 and retry mode initialization up to four times. Failed
 restoration prevents panel power-on until the shared supply is verified.
-Physical warm-reset recovery remains to be tested. The idle modem on it costs about 11 mA.
+Physical warm-reset recovery has been verified. The idle modem on it costs about 11 mA.
+
+For experimental headphone output, stop playback before changing modes. The
+module receives TX=1 and MODE=2, then an inquiry and a selected 12-hex-digit
+address. Connection is accepted only after a success reply; music mode uses
+the vendor's BTSCO=0 / PP=1 sequence. The local amplifier stays disabled in
+transmitter mode. A reported disconnect or I2S failure stops playback without
+falling back to the speaker. Selecting speaker explicitly restores mode 1;
+leaving the player closes the transmitter UART and defers mode 1 setup to the
+next local playback. The transmitter UART uses a 1024-byte receive buffer.
+Bluetooth audio is explicitly enabled independently of page-turner BLE.
+Mode 2 is acknowledged and allowed to settle, and firmware version is queried
+before inquiry; idle confirmed mode is reused across scans. Silent Mode 2
+initialization uses the same guarded shared-rail recovery as Mode 1. Manual
+restart also uses this guard and shared 30-second cooldown. The version can
+be unreported even after a confirmed mode acknowledgement. Scan has a bounded 30-second response window,
+connect 20 seconds. Diagnostic UART lines are escaped and bounded, and scan
+logs summarize bytes, parsed lines and discarded responses. Discovery uses
+vendor-style raw UART reception and newline framing, accepts all valid
+12-hex-digit device addresses without filtering device types or names, and
+lists up to 64 unique devices. Name control characters are handled only
+when producing a display label; embedded NULs terminate the name, not the
+response. The local line buffer remains bounded at 512 bytes. Automatic reconnect
+and persisted device pairing are not implemented.
 
 To sleep, finish display and storage work, call `display.deepSleep()`, then
 `metalioplus::powerOff()`. `deepSleep()` redraws the sleep image with GC16 on

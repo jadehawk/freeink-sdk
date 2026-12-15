@@ -73,6 +73,27 @@ int main() {
   assert(freeink::metalioplus::outputLatch() & (1u << freeink::metalioplus::PIN_RADIO_POWER));
   assert(speaker.begin()); speaker.powerDown();
   puts("Metalio Plus: ten repeated WAV sessions, missing-clock recovery, stop and shared rail tests passed");
+  HeadphoneDevice headphones[1]{};
+  assert(prepareHeadphoneMode());
+  assert(scanHeadphones(headphones, 1) == 1);
+  assert(connectHeadphones(headphones[0].address));
+  const size_t beforeBtWrites = Wire.writes.size();
+  pos = 44; writtenSlots.clear();
+  assert(speaker.playPcm16([&](uint8_t* dst, size_t n) {
+    n = std::min(n, data.size() - pos);
+    memcpy(dst, data.data() + pos, n); pos += n;
+    return static_cast<int>(n);
+  }));
+  runTask();
+  assert(speaker.playbackSucceeded() && speaker.submittedFrames() == 3);
+  assert(writtenSlots[256] == outputSample(1000, 50));
+  speaker.powerDown();
+  for (size_t i = beforeBtWrites; i < Wire.writes.size(); ++i) {
+    const auto& write = Wire.writes[i];
+    if (write[0] == 2) assert(!(write[1] & (1u << freeink::metalioplus::PIN_AMP_ENABLE)));
+  }
+  assert(selectLocalSpeaker());
+  puts("Metalio Plus streamed PCM to transmitter path with amplifier muted passed");
 #else
   Microphone mic, duplicateMic;
   assert(!speaker.play({}, false));

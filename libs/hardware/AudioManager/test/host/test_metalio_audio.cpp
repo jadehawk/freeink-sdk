@@ -188,6 +188,145 @@ int main() {
   assert(ensureAudioRailForPanel() && !audioRailUncertain());
   assert(outputLatch() & AUDIO_RAIL);
   puts("Metalio Plus guarded rail reset, recovery cooldown, panel-on refusal and restoration passed");
+
+  // Transmitter mode must be acknowledged, and connection must be confirmed.
+  uartReply = "SET MODE 1\r\n";
+  uartMode2Reply = "SET MODE 20\r\n";
+  HeadphoneDevice devices[2]{};
+  uartCommands.clear();
+  assert(scanHeadphones(devices, 2) == -1 && uartCommands.empty()); // Explicit enable required.
+  assert(!prepareHeadphoneMode());
+  assert(headphoneSelected() && !headphoneConnected() && !headphoneReady());
+  assert(!acquireAudio(&owner, false));
+  assert(selectLocalSpeaker() && !headphoneSelected());
+  uartMode2Reply = "SET MODE 2\r\n";
+  uartScanReply = "INQUIRING START\r\nAT+BT:001122334455Headphones\r\n"
+                  "AT+BT:INVALID00000bad\r\nAT+BT:001122334455Updated name\r\n"
+                  "AT+BT:AABBCCDDEEFFSecond\r\nAT+BT:112233445566Overflow\r\nINQ COMPLETE\r\n";
+  assert(prepareHeadphoneMode() && headphoneReady());
+  assert(!strcmp(headphoneFirmwareVersion(), "V1.2.3"));
+  assert(scanHeadphones(devices, 2) == 2);
+  assert(uartRxBufferSize == 1024);
+  assert(!strcmp(devices[0].address, "001122334455") && !strcmp(devices[0].name, "Updated name"));
+  assert(!strcmp(devices[1].address, "AABBCCDDEEFF"));
+
+  // Repeated inquiry reuses the confirmed mode. Empty results are valid,
+  // while fragmentation, leading whitespace and malformed rows are bounded.
+  uartCommands.clear();
+  uartScanReply = "INQUIRING START\r\nINQ COMPLETE\r\n";
+  assert(scanHeadphones(devices, 2) == 0);
+  assert(uartCommands == "AT+INQUIRING\r\n");
+  uartCommands.clear();
+  uartFragmentEvery = 7; uartLastPause = size_t(-1);
+  uartScanReply = "INQUIRING START\r\n \tAT+BT: 001122334455 Headphones  \r\n"
+                  " AT+BT:aabbccddeeff Second\r\nAT+BT:invalid12345 Bad\r\n" +
+                  std::string(600, 'X') + "\r\nINQ COMPLETE\r\n";
+  assert(scanHeadphones(devices, 2) == 2);
+  assert(uartCommands == "AT+INQUIRING\r\n");
+  assert(!strcmp(devices[0].name, "Headphones"));
+  assert(!strcmp(devices[1].address, "AABBCCDDEEFF"));
+  assert(audioBus().headphoneDroppedLines == 1);
+  uartFragmentEvery = 0;
+  // Hardware log 25: a complete address and name were discarded because
+  // an extra non-printable byte accompanied the result. Exercise NUL,
+  // control bytes, and UTF-8, not just printable mock responses.
+  uartScanReply = "INQUIRING START\r\nAT+BT:844615e02c1cSineAudio DS6301+";
+  uartScanReply.push_back('\0');
+  uartScanReply += "\r\nAT+BT:001122334455Head";
+  uartScanReply.push_back('\x01');
+  uartScanReply += "phones\r\nINQ COMPLETE\r\n";
+  assert(scanHeadphones(devices, 2) == 2);
+  assert(!strcmp(devices[0].address, "844615E02C1C"));
+  assert(!strcmp(devices[0].name, "SineAudio DS6301+"));
+  assert(!strcmp(devices[1].name, "Head phones"));
+  assert(audioBus().headphoneDroppedLines == 0);
+
+  // All types of discovered devices, including unnamed and UTF-8 names,
+  // are listed up to the manufacturer's 64-device limit.
+  HeadphoneDevice many[64]{};
+  uartScanReply = "INQUIRING START\r\n";
+  for (unsigned i = 0; i < 64; ++i) {
+    char item[96];
+    snprintf(item, sizeof(item), "AT+BT:AA000000%04X%s\r\n", i,
+             i == 0 ? "" : i == 1 ? "Speaker \xE2\x99\xAB" : "Device");
+    uartScanReply += item;
+  }
+  uartScanReply += "INQ COMPLETE\r\n";
+  assert(scanHeadphones(many, 64) == 64);
+  assert(!strcmp(many[0].name, many[0].address));
+  assert(!strcmp(many[1].name, "Speaker \xE2\x99\xAB"));
+  assert(audioBus().headphoneDroppedLines == 0);
+  assert(!connectHeadphones("00112233445\r"));
+  assert(!acquireAudio(&owner, false));
+  uartConnectReply = "CONNECT TIMEOUT\r\n";
+  assert(!connectHeadphones(devices[0].address) && !headphoneConnected());
+  uartConnectReply = "CONNECT SUCCESS\r\n";
+  uartCommands.clear();
+  assert(connectHeadphones(devices[0].address) && headphoneConnected());
+  assert(uartCommands == "AT+CONNECT=844615E02C1C\r\nAT+BTSCO=0\r\nAT+PP=1\r\n");
+  uartCommands.clear();
+  assert(acquireAudio(&owner, false) && startAudio(&owner, false));
+  assert(!selectLocalSpeaker()); // No route changes with active I2S.
+  assert(setAmplifier(true));
+  assert(!(outputLatch() & (1u << PIN_AMP_ENABLE)));
+  assert(uartCommands.empty()); // No implicit mode 1 while streaming to headphones.
+  uartActiveReply = "DISCONNECTED\r\n"; uartReplyPos = 0; uartReplyActive = true;
+  pollHeadphones();
+  assert(!headphoneConnected() && headphoneSelected());
+  releaseAudio(&owner, false);
+  assert(!acquireAudio(&owner, false)); // No automatic speaker fallback.
+  assert(selectLocalSpeaker() && !headphoneSelected());
+  assert(acquireAudio(&owner, false) && startAudio(&owner, false));
+  assert(setAmplifier(true) && (outputLatch() & (1u << PIN_AMP_ENABLE)));
+  assert(setAmplifier(false));
+  releaseAudio(&owner, false);
+  // A scan without a complete response must time out, not enable playback.
+  uartScanReply = "INQUIRING START\r\n";
+  assert(prepareHeadphoneMode());
+  const auto scanStart = millis();
+  assert(scanHeadphones(devices, 2) == -1);
+  assert(millis() - scanStart >= 30000 && millis() - scanStart < 34000);
+  assert(!connectHeadphones("001122334455") && !acquireAudio(&owner, false));
+  assert(selectLocalSpeaker(false));
+  assert(!audioBus().headphoneUartOpen && !audioBus().modeReady);
+  puts("Metalio Plus Bluetooth scan, pairing, mute, disconnect and local restoration passed");
+
+  // Recover the exact failure seen on hardware: Mode 2 UART silent on
+  // repeated enables, even though Mode 1 had previously been cached.
+  delay(30000);
+  audioRailRecovery() = []() -> bool {
+    assert(!audioBus().headphoneUartOpen && !audioBus().txEnabled && !audioBus().rxEnabled);
+    if (!resetAudioRailWithPanelOff()) return false;
+    uartMode2Reply = "SET MODE 2\r\n";
+    return true;
+  };
+  audioBus().modeReady = true;
+  uartMode2Reply.clear();
+  uartVersionReply = "AT+GVER=V9.8.7\r\n";
+  uartCommands.clear();
+  assert(prepareHeadphoneMode() && headphoneReady());
+  assert(!strcmp(headphoneFirmwareVersion(), "V9.8.7"));
+  assert(uartCommands.find("AT+MODE=1") == std::string::npos);
+  assert(uartCommands.find("AT+GVER=1") != std::string::npos);
+  // Explicit restart also respects the common guarded reset cooldown.
+  assert(!prepareHeadphoneMode(true) && !headphoneReady() && headphoneSelected());
+  assert(!acquireAudio(&owner, false));
+  delay(30000);
+  assert(prepareHeadphoneMode(true) && headphoneReady());
+  assert(!strcmp(headphoneFirmwareVersion(), "V9.8.7"));
+  assert(selectLocalSpeaker(false));
+
+  // Non-silent errors never trigger automatic shared-rail cycling.
+  delay(30000);
+  uartMode2Reply = "ERROR\r\n";
+  auto lastRecovery = audioBus().lastRailRecovery;
+  assert(!prepareHeadphoneMode() && headphoneSelected() && !headphoneReady());
+  assert(audioBus().lastRailRecovery == lastRecovery);
+  uartMode2Reply = "SET MODE 2\r\n";
+  uartVersionReply.clear();
+  assert(prepareHeadphoneMode() && headphoneReady() && !headphoneFirmwareVersion()[0]);
+  assert(selectLocalSpeaker(false));
+  puts("Metalio Plus explicit enable, firmware identification, silent UART recovery and restart cooldown passed");
 #endif
   puts("Metalio audio format, ownership, duplex lifecycle, cleanup and retries passed");
 }
