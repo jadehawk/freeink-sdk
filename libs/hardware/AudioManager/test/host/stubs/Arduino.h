@@ -4,6 +4,7 @@ using TaskHandle_t = void*;
 constexpr int pdPASS = 1;
 #define pdMS_TO_TICKS(ms) (ms)
 #define log_e(...) ((void)0)
+#define log_i(...) ((void)0)
 inline void (*pendingTask)(void*) = nullptr;
 inline void* pendingArg = nullptr;
 inline bool failTask = false;

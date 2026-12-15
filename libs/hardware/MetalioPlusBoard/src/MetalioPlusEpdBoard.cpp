@@ -259,6 +259,10 @@ void boardPowerOn(epd_ctrl_state_t* state) {
   tpsOk = false;
   if (!expanderOk) expanderOk = ensureBooted();  // it may have answered since boot
   if (!expanderOk) return;
+  if (!ensureAudioRailForPanel()) {
+    ESP_LOGE(TAG, "Shared rail not verified; refusing panel power-on");
+    return;
+  }
   // One attempt plus three full power-cycle retries, as in the vendor firmware.
   for (int attempt = 0; attempt <= 3; ++attempt) {
     if (powerOnOnce(state)) {

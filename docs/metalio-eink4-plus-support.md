@@ -35,8 +35,10 @@ Serial/JTAG, so no PHY handoff is needed: while the drive is up, GPIO36 (the
 ANA_SW analog switch) is driven low to route the USB-C port to the OTG PHY, and
 high again afterwards, as the vendor does.
 
-Not supported yet: the BH1098G Bluetooth audio module (speaker and microphone),
-the 4G modem and the camera connector. The charger is left as the hardware
+Experimental local speaker playback is supported via AudioManager (16 kHz, 16-bit PCM WAV).
+Tone and SD WAV playback have been verified on hardware after cold boot.
+Warm-reset recovery is pending physical validation. Bluetooth headphone pairing, microphone capture,
+the 4G modem and the camera connector are not supported yet. The charger is left as the hardware
 configures it.
 
 ## Pins
@@ -63,10 +65,21 @@ power line on P0.5 is shared with the camera, and touch reset on P1.2 with the
 HapticManager and Imu call the idempotent `metalioplus::ensureBooted()`. It
 enables the I²C bus lock, powers the screen rail (P0.5) and the radio rail
 (P1.4), leaves the TPS65185 asleep and gives the FT6336U a clean reset, then
-waits the 300 ms the touch controller needs. The radio rail must stay on:
-besides the 4G modem, Bluetooth audio module and amplifier, which the SDK does
-not drive, it supplies the TPS65185, which stops answering at 0x68 when the
-rail is low. The idle modem on it costs about 11 mA.
+waits the 300 ms the touch controller needs. The radio rail must stay on during panel use:
+besides the 4G modem, Bluetooth audio module and amplifier, it supplies the
+TPS65185, which stops answering at 0x68 when the rail is low. Audio shutdown
+releases I2S/UART and disables the amplifier without dropping this rail.
+The confirmed audio mode is cached until reboot or an I2S write failure;
+UART initialization is bounded to four attempts and is not repeated between
+successful playback sessions. If all four writes receive zero UART bytes, the
+EPDiy driver may authorize one guarded recovery (30-second cooldown). It
+locks waveform/VCOM work, powers the panel off, enters TPS standby with only
+WAKEUP asserted, verifies PWR_GOOD and the ENABLE/PG registers are clear,
+then returns to sleep and waits 120 ms. Only then does it cut P1.4 with the
+vendor's three-second motor discharge, restore and verify the shared rail,
+and retry mode initialization up to four times. Failed
+restoration prevents panel power-on until the shared supply is verified.
+Physical warm-reset recovery remains to be tested. The idle modem on it costs about 11 mA.
 
 To sleep, finish display and storage work, call `display.deepSleep()`, then
 `metalioplus::powerOff()`. `deepSleep()` redraws the sleep image with GC16 on

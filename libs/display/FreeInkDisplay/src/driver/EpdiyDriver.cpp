@@ -114,6 +114,17 @@ void powerOffLocked() {
   g_powered = false;
 }
 
+bool recoverAudioRail() {
+  if (!g_started || !g_powerLock) return false;
+  // Same mutex as waveforms, VCOM diagnostics and the deferred power-off timer.
+  if (xSemaphoreTake(g_powerLock, pdMS_TO_TICKS(2000)) != pdTRUE) return false;
+  powerOffLocked();
+  const bool recovered = metalioplus::resetAudioRailWithPanelOff();
+  xSemaphoreGive(g_powerLock);
+  LOG_INF(TAG, "Audio shared rail recovery: %s", recovered ? "restored" : "failed or unsafe");
+  return recovered;
+}
+
 void powerOffTimerFired(void*) {
   // A frame in progress holds the lock and re-arms the timer when it ends.
   if (xSemaphoreTake(g_powerLock, 0) != pdTRUE) return;
@@ -355,6 +366,10 @@ void EpdiyDriver::begin(EpdBus& bus) {
   // black and back.
   epd_hl_set_all_white(&g_hl);
   g_firstFrameAllPixels = true;
+  metalioplus::audioRailRecovery() = recoverAudioRail;
+  metalioplus::audioDiagnostic() = [](const char* event, unsigned detail) {
+    LOG_INF("AUDIO", "%s (detail=%u)", event, detail);
+  };
 }
 
 int EpdiyDriver::measuredVcomMv() const { return g_vcom.measured; }

@@ -10,7 +10,7 @@
 #include <driver/i2s_std.h>
 
 #include <memory>
-#if FREEINK_DEVICE_METALIO_EINK4
+#if FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS
 #include <MetalioAudio.h>
 #endif
 
@@ -113,7 +113,7 @@ bool AudioManager::begin() {
   if (begun_) return true;
   const auto& cfg = BoardConfig::ACTIVE.audio;
   if (!present()) return false;
-#if FREEINK_DEVICE_METALIO_EINK4
+#if FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS
   if (cfg.output == BoardConfig::AudioOutput::MetalioModule) {
     begun_ = metalio::acquireAudio(this, false);
     return begun_;
@@ -169,7 +169,7 @@ void AudioManager::codecMute(bool mute) {
 }
 
 void AudioManager::setAmp(bool on) {
-#if FREEINK_DEVICE_METALIO_EINK4
+#if FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS
   if (BoardConfig::ACTIVE.audio.output == BoardConfig::AudioOutput::MetalioModule) {
     if (!metalio::setAmplifier(on)) log_e("Metalio amplifier control failed");
     return;
@@ -184,7 +184,7 @@ void AudioManager::powerDown() {
   const auto& cfg = BoardConfig::ACTIVE.audio;
   if (!begun_) return;
   stop();
-#if FREEINK_DEVICE_METALIO_EINK4
+#if FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS
   if (cfg.output == BoardConfig::AudioOutput::MetalioModule) {
     teardownI2s();
     begun_ = false;
@@ -240,7 +240,7 @@ bool AudioManager::parseWavHeader(const WavSource& source, WavInfo& info) {
 }
 
 bool AudioManager::ensureI2s(uint32_t sampleRate) {
-#if FREEINK_DEVICE_METALIO_EINK4
+#if FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS
   if (BoardConfig::ACTIVE.audio.output == BoardConfig::AudioOutput::MetalioModule) {
     if (sampleRate != metalio::AUDIO_RATE || !metalio::startAudio(this, false)) return false;
     txChan_ = metalio::audioBus().tx;
@@ -305,7 +305,7 @@ bool AudioManager::ensureI2s(uint32_t sampleRate) {
 }
 
 void AudioManager::teardownI2s() {
-#if FREEINK_DEVICE_METALIO_EINK4
+#if FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS
   if (BoardConfig::ACTIVE.audio.output == BoardConfig::AudioOutput::MetalioModule) {
     metalio::releaseAudio(this, false);
     txChan_ = nullptr;
@@ -333,12 +333,31 @@ bool AudioManager::play(const WavSource& source, bool loop) {
     log_e("unsupported WAV (need 16-bit PCM, 1-2ch, 8-48 kHz)");
     return false;
   }
-#if FREEINK_DEVICE_METALIO_EINK4
+#if FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS
   if (BoardConfig::ACTIVE.audio.output == BoardConfig::AudioOutput::MetalioModule &&
       (info.sampleRate != metalio::AUDIO_RATE || info.dataLength == 0 ||
        info.dataLength % (info.channels * sizeof(int16_t)) != 0)) return false;
 #endif
   if (!source.seek(info.dataStart)) return false;
+  return startPlayback(source, info, loop, false);
+}
+
+bool AudioManager::playPcm16(const std::function<int(uint8_t*, size_t)>& read) {
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  if (!read || (!begun_ && !begin())) return false;
+  stop();
+  WavInfo info;
+  info.sampleRate = metalio::AUDIO_RATE;
+  info.channels = 1;
+  info.bitsPerSample = 16;
+  return startPlayback(WavSource{read, {}}, info, false, true);
+#else
+  (void)read;
+  return false;
+#endif
+}
+
+bool AudioManager::startPlayback(const WavSource& source, const WavInfo& info, bool loop, bool streaming) {
   if (!ensureI2s(info.sampleRate)) {
     log_e("i2s setup failed");
     return false;
@@ -352,13 +371,18 @@ bool AudioManager::play(const WavSource& source, bool loop) {
   source_ = source;
   wav_ = info;
   loop_ = loop;
+  streamingPcm_ = streaming;
   stopRequested_ = false;
+  playbackSucceeded_ = false;
+  submittedFrames_ = 0;
   playing_ = true;
 
   // Same shape as the OEM "musicTask" (high priority, core 0 — the Arduino
   // loop owns core 1); 8K stack covers the on-stack sample buffers.
-  if (xTaskCreatePinnedToCore(taskEntry, "audio_play", 8192, this, 10, &task_, 0) != pdPASS) {
-#if FREEINK_DEVICE_METALIO_EINK4
+  // Compressed sources run decoder callbacks on this worker; minimp3 needs
+  // substantially more stack than the PCM-only path.
+  if (xTaskCreatePinnedToCore(taskEntry, "audio_play", streaming ? 24576 : 8192, this, 10, &task_, 0) != pdPASS) {
+#if FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS
     if (BoardConfig::ACTIVE.audio.output == BoardConfig::AudioOutput::MetalioModule) {
       metalio::stopAudio(this, false);
       chanEnabled_ = false;
@@ -392,7 +416,7 @@ bool AudioManager::playBuffer(const uint8_t* data, size_t len, bool loop) {
 }
 
 void AudioManager::stop() {
-#if FREEINK_DEVICE_METALIO_EINK4
+#if FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS
   if (BoardConfig::ACTIVE.audio.output == BoardConfig::AudioOutput::MetalioModule) {
     if (!begun_) return;
     stopRequested_ = true;
@@ -417,7 +441,7 @@ void AudioManager::stop() {
 
 void AudioManager::taskEntry(void* self) { static_cast<AudioManager*>(self)->taskLoop(); }
 
-#if FREEINK_DEVICE_METALIO_EINK4
+#if FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS
 void AudioManager::taskLoopMetalio() {
   auto tx = static_cast<i2s_chan_handle_t>(txChan_);
   // Fixed stack buffers, no allocations in the streaming loop. 128 frames
@@ -426,6 +450,7 @@ void AudioManager::taskLoopMetalio() {
   int32_t slots[256] = {};
   const size_t frameBytes = wav_.channels * sizeof(int16_t);
   size_t consumed = 0;
+  bool eof = false;
   bool ok = true;
   auto writeAll = [&](const void* data, size_t bytes) {
     const auto* p = static_cast<const uint8_t*>(data);
@@ -434,7 +459,15 @@ void AudioManager::taskLoopMetalio() {
       // ESP-IDF takes milliseconds here, not FreeRTOS ticks. Missing external
       // clocks must time out instead of trapping stop()/powerDown().
       const auto err = i2s_channel_write(tx, p, bytes, &written, 100);
-      if (err != ESP_OK || written == 0 || written > bytes) return false;
+      if (err != ESP_OK || written == 0 || written > bytes) {
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+        // Missing external clocks may mean the powered module lost its mode.
+        metalio::invalidateAudioMode();
+        log_e("Metalio Plus audio: I2S write failed (%d, %u/%u bytes); mode invalidated", err,
+              static_cast<unsigned>(written), static_cast<unsigned>(bytes));
+#endif
+        return false;
+      }
       p += written;
       bytes -= written;
     }
@@ -443,20 +476,22 @@ void AudioManager::taskLoopMetalio() {
   ok = writeAll(slots, sizeof(slots));
   if (ok && !stopRequested_) ok = metalio::setAmplifier(true);
   while (ok && !stopRequested_) {
-    if (consumed == wav_.dataLength) {
+    if (streamingPcm_ ? eof : consumed == wav_.dataLength) {
       if (!loop_ || !source_.seek(wav_.dataStart)) break;
       consumed = 0;
     }
-    size_t want = wav_.dataLength - consumed;
     const size_t capacity = 128 * frameBytes;
+    size_t want = streamingPcm_ ? capacity : wav_.dataLength - consumed;
     if (want > capacity) want = capacity;
     size_t filled = 0;
     while (filled < want && !stopRequested_) {
       const int n = source_.read(input + filled, want - filled);
+      if (n == 0 && streamingPcm_) { eof = true; break; }
       if (n <= 0 || static_cast<size_t>(n) > want - filled) { ok = false; break; }
       filled += n;
     }
-    if (!ok || stopRequested_) break;
+    if (filled % frameBytes) ok = false;
+    if (!ok || stopRequested_ || !filled) break;
     const uint8_t volume = volume_.load();
     for (size_t i = 0; i < filled / frameBytes; ++i) {
       const auto* p = input + i * frameBytes;
@@ -466,7 +501,10 @@ void AudioManager::taskLoopMetalio() {
       slots[i * 2 + 1] = metalio::outputSample(right, volume);
     }
     ok = writeAll(slots, filled / frameBytes * 2 * sizeof(int32_t));
-    consumed += filled;
+    if (ok) {
+      consumed += filled;
+      submittedFrames_.fetch_add(static_cast<uint32_t>(filled / frameBytes));
+    }
   }
   // Push enough silence to drain the default six DMA descriptors on normal
   // completion. A stop request skips draining for responsive cancellation.
@@ -476,13 +514,15 @@ void AudioManager::taskLoopMetalio() {
   metalio::stopAudio(this, false);
   chanEnabled_ = false;
   task_ = nullptr;
+  playbackSucceeded_ = ok && !stopRequested_ && (streamingPcm_ ? eof && consumed > 0 : consumed == wav_.dataLength);
+  if (!ok && !stopRequested_) log_e("Metalio audio playback failed");
   playing_ = false;
   vTaskDelete(nullptr);
 }
 #endif
 
 void AudioManager::taskLoop() {
-#if FREEINK_DEVICE_METALIO_EINK4
+#if FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS
   if (BoardConfig::ACTIVE.audio.output == BoardConfig::AudioOutput::MetalioModule) {
     taskLoopMetalio();
     return;
@@ -577,6 +617,7 @@ bool AudioManager::present() const { return false; }
 bool AudioManager::begin() { return false; }
 void AudioManager::setVolume(uint8_t) {}
 bool AudioManager::play(const WavSource&, bool) { return false; }
+bool AudioManager::playPcm16(const std::function<int(uint8_t*, size_t)>&) { return false; }
 bool AudioManager::playBuffer(const uint8_t*, size_t, bool) { return false; }
 void AudioManager::stop() {}
 void AudioManager::powerDown() {}

@@ -92,10 +92,174 @@ inline bool setOutput(uint8_t pin, bool high) { return setOutputs(1u << pin, hig
 
 inline bool readInputs(uint16_t& value) { return readRegister(0, value); }
 
+// Registered by the EPDiy driver after initialization. Only that driver may
+// authorize a shared-rail reset while holding its waveform/power mutex.
+using AudioRailRecovery = bool (*)();
+inline AudioRailRecovery& audioRailRecovery() {
+  static AudioRailRecovery handler = nullptr;
+  return handler;
+}
+
+// Optional firmware logger; the EPDiy driver registers its standard logger.
+using AudioDiagnostic = void (*)(const char*, unsigned);
+inline AudioDiagnostic& audioDiagnostic() {
+  static AudioDiagnostic handler = nullptr;
+  return handler;
+}
+inline void reportAudioDiagnostic(const char* event, unsigned detail = 0) {
+  if (auto handler = audioDiagnostic()) handler(event, detail);
+}
+
+// Only accessed under outputMutex(). Set before any possibly successful
+// rail-off write and cleared only by verified restoration.
+inline bool& audioRailUncertain() {
+  static bool uncertain = false;
+  return uncertain;
+}
+
+constexpr uint16_t AUDIO_RAIL = 1u << PIN_RADIO_POWER;
+constexpr uint16_t AUDIO_LOADS = (1u << PIN_AMP_ENABLE) | (1u << PIN_MOTOR);
+constexpr uint16_t PANEL_RAILS = (1u << PIN_TPS_WAKEUP) | (1u << PIN_TPS_PWRUP) | (1u << PIN_TPS_VCOM_CTRL);
+
+// Caller MUST hold the display power lock and have powered off the panel.
+// Keep the expander output mutex across the entire pulse: no haptic or other
+// output writer may alter the discharge load or raise a panel control line.
+inline bool resetAudioRailWithPanelOff() {
+  std::lock_guard<std::mutex> lock(outputMutex());
+  uint16_t actual = 0, inputs = 0;
+  constexpr uint16_t WAKE = 1u << PIN_TPS_WAKEUP;
+  constexpr unsigned long PG_TIMEOUT_MS = 500;
+  auto writeLatch = [&](uint16_t value) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      if (writeRegister(2, value)) {
+        outputLatch() = value;
+        return true;
+      }
+      delay(10);
+    }
+    return false;
+  };
+  auto readLatch = [&](uint16_t& value) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      if (readRegister(2, value)) return true;
+      delay(10);
+    }
+    return false;
+  };
+  if (!readLatch(actual) || (actual & PANEL_RAILS) || !(actual & AUDIO_RAIL)) {
+    log_e("Audio rail reset refused: initial panel latch unavailable or unsafe (0x%04x)",
+          static_cast<unsigned>(actual));
+    return false;
+  }
+  const uint16_t asleep = actual & ~PANEL_RAILS;
+  // TI TPS65185 section 8.4.4.2: WAKEUP high with PWRUP low enters
+  // standby, NOT active. PG is open-drain and may float high in sleep.
+  // Verify while its internal circuitry is powered, not after WAKEUP falls.
+  const uint16_t standby = asleep | WAKE;
+  uint16_t latch = 0;
+  const bool awake = writeLatch(standby) && readLatch(latch) &&
+                     (latch & (PANEL_RAILS | AUDIO_RAIL)) == (WAKE | AUDIO_RAIL);
+  bool verifiedOff = false;
+  unsigned readFailures = 0;
+  uint8_t enable = 0xff, pg = 0xff;
+  auto readTps = [](uint8_t reg, uint8_t& value) {
+    const freeink::I2cBusLock busLock;
+    Wire.beginTransmission(0x68);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0 ||
+        Wire.requestFrom(uint8_t(0x68), uint8_t(1), uint8_t(true)) != 1) return false;
+    value = Wire.read();
+    return true;
+  };
+  if (awake) {
+    delay(50); // same TPS wake settling interval as normal panel power-on
+    const auto started = millis();
+    do {
+      if (readRegister(2, latch) && readInputs(inputs) &&
+          readTps(0x01, enable) && readTps(0x0f, pg)) {
+        if ((latch & (PANEL_RAILS | AUDIO_RAIL)) != (WAKE | AUDIO_RAIL)) break;
+        // All six rail enable bits and all six power-good bits must be clear.
+        if (!(inputs & (1u << PIN_TPS_PWR_GOOD)) &&
+            !(enable & 0x3f) && !(pg & 0xfa)) {
+          verifiedOff = true;
+          break;
+        }
+      } else {
+        ++readFailures;
+      }
+      delay(10);
+    } while (millis() - started <= PG_TIMEOUT_MS);
+  }
+  // Always restore sleep, including on failed standby entry or verification.
+  const bool slept = writeLatch(asleep);
+  delay(120); // vendor TPS sleep settling interval
+  const bool sleepVerified = slept && readLatch(actual) &&
+                             (actual & (PANEL_RAILS | AUDIO_RAIL)) == AUDIO_RAIL;
+  if (!sleepVerified) audioRailUncertain() = true;
+  if (!verifiedOff || !sleepVerified) {
+    log_e("Audio rail reset refused: standby=%d off=%d sleep=%d latch=0x%04x inputs=0x%04x ENABLE=0x%02x PG=0x%02x I2C failures=%u",
+          awake, verifiedOff, sleepVerified, static_cast<unsigned>(actual),
+          static_cast<unsigned>(inputs), static_cast<unsigned>(enable),
+          static_cast<unsigned>(pg), readFailures);
+    return false;
+  }
+  reportAudioDiagnostic("TPS standby rails verified off; sleep settled", 120);
+
+  const uint16_t quiet = actual & ~AUDIO_LOADS;
+  if (!writeLatch(quiet)) {
+    log_e("Audio rail reset refused: could not disable amplifier/motor");
+    return false;
+  }
+  const uint16_t off = quiet & ~AUDIO_RAIL;
+  audioRailUncertain() = true;
+  const bool cut = writeLatch(off);
+  uint16_t low = 0;
+  const bool confirmedLow = cut && readRegister(2, low) && !(low & AUDIO_RAIL);
+  // Vendor reset: motor is the discharge load while the rail is off.
+  const bool discharge = confirmedLow && writeLatch(off | (1u << PIN_MOTOR));
+  delay(3000);
+  // Always remove the discharge load and restore the rail, even on failure.
+  // Do not make a fresh rail-off attempt after a failed initial cut.
+  const bool motorOff = !confirmedLow || writeLatch(off);
+  const bool restored = writeLatch(quiet | AUDIO_RAIL);
+  delay(80);
+  uint16_t verified = 0;
+  const bool readback = readRegister(2, verified);
+  if (readback) outputLatch() = verified;
+  const bool safe = readback && (verified & (AUDIO_RAIL | AUDIO_LOADS | PANEL_RAILS)) == AUDIO_RAIL;
+  audioRailUncertain() = !safe;
+  if (!(confirmedLow && discharge && motorOff && restored && safe)) {
+    log_e("Audio rail reset failed: cut=%d low=%d discharge=%d motorOff=%d restored=%d readback=%d latch=0x%04x",
+          cut, confirmedLow, discharge, motorOff, restored, readback, static_cast<unsigned>(verified));
+    return false;
+  }
+  return true;
+}
+
+// A failed rail restoration must never permit a TPS power-up. Restore and
+// verify the shared supply before attempting another waveform.
+inline bool ensureAudioRailForPanel() {
+  std::lock_guard<std::mutex> lock(outputMutex());
+  if (!audioRailUncertain()) return true;
+  uint16_t actual = 0;
+  if (!readRegister(2, actual)) return false;
+  outputLatch() = actual;
+  if (actual & PANEL_RAILS) return false;
+  const uint16_t restored = (actual & ~AUDIO_LOADS) | AUDIO_RAIL;
+  if (!writeRegister(2, restored)) return false;
+  outputLatch() = restored;
+  delay(80);
+  if (!readRegister(2, actual)) return false;
+  outputLatch() = actual;
+  const bool safe = (actual & (AUDIO_RAIL | AUDIO_LOADS | PANEL_RAILS)) == AUDIO_RAIL;
+  audioRailUncertain() = !safe;
+  return safe;
+}
+
 // Powers the screen rail and the radio rail, releases touch (and 4G modem)
 // reset and leaves the TPS65185 asleep. The radio rail (P1.4) also feeds the 4G
-// modem, Bluetooth audio module and amplifier, which nothing here drives, but it
-// cannot be left off: with it low the TPS65185 stops answering at 0x68 and the
+// modem, Bluetooth audio module and amplifier. It cannot be left off: with it
+// low the TPS65185 stops answering at 0x68 and the
 // panel cannot be powered (measured). Retries are rate-limited so a missing
 // expander does not stall polls.
 inline bool ensureBooted(uint32_t waitMs = 0) {

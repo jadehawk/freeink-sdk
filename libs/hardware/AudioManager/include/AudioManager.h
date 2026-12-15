@@ -51,12 +51,17 @@ class AudioManager {
   // 16 kHz only, matching its external module clock. Callbacks must return
   // promptly; stop() waits for the playback task to finish.
   bool play(const WavSource& source, bool loop);
+  // Metalio Plus: streamed mono PCM at 16 kHz; zero is clean EOF.
+  bool playPcm16(const std::function<int(uint8_t*, size_t)>& read);
 
   // Convenience: play from a memory buffer (e.g. an embedded default sound).
   bool playBuffer(const uint8_t* data, size_t len, bool loop);
 
   void stop();
   bool isPlaying() const { return playing_; }
+  // Metalio: true after natural EOF and successful I2S drain.
+  bool playbackSucceeded() const { return playbackSucceeded_; }
+  uint32_t submittedFrames() const { return submittedFrames_.load(); }
 
   // Codec power-down. Metalio releases speaker ownership of the shared I2S
   // bus; microphone capture may continue. begin() restores it.
@@ -75,6 +80,7 @@ class AudioManager {
   void taskLoop();
   void taskLoopMetalio();
   bool parseWavHeader(const WavSource& source, WavInfo& info);
+  bool startPlayback(const WavSource& source, const WavInfo& info, bool loop, bool streaming);
   bool ensureI2s(uint32_t sampleRate);
   void teardownI2s();
 
@@ -87,11 +93,14 @@ class AudioManager {
   bool begun_ = false;
   std::atomic<bool> playing_{false};
   std::atomic<bool> stopRequested_{false};
+  std::atomic<bool> playbackSucceeded_{false};
+  std::atomic<uint32_t> submittedFrames_{0};
   TaskHandle_t task_ = nullptr;
 
   WavSource source_;
   WavInfo wav_;
   bool loop_ = false;
+  bool streamingPcm_ = false;
 
   void* txChan_ = nullptr;  // i2s_chan_handle_t (kept void* to slim the header)
   volatile bool chanEnabled_ = false;

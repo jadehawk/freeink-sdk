@@ -6,6 +6,12 @@
 #include <cstring>
 #include <cstdlib>
 #define IRAM_ATTR
+#ifndef log_e
+#define log_e(...) ((void)0)
+#endif
+#ifndef log_i
+#define log_i(...) ((void)0)
+#endif
 constexpr int HIGH=1, LOW=0, INPUT=1, OUTPUT=3, INPUT_PULLUP=5, INPUT_PULLDOWN=6, FALLING=2, ADC_11db=3, OUTPUT_OPEN_DRAIN=0x13;
 inline unsigned long fakeNow=1000;
 inline int gpioLevels[80]={};

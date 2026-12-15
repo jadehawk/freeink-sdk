@@ -12,6 +12,11 @@ struct WireStub {
   unsigned offset=0;
   bool failExpander=false, failTouch=false;
   unsigned long expanderReadyAt=0;  // expander NACKs until millis() reaches this
+  unsigned long pgFallsAt=0;  // optional delayed TPS power-good deassertion
+  unsigned failInputReads=0;  // simulate transient input read failures
+  bool pgFloatsHighInSleep=false;
+  uint8_t tpsEnable=0, tpsPg=0;
+  bool failTps=false;
   bool started=false;
   int ends=0;
   bool begin(int,int,uint32_t) { started=true; return true; }
@@ -22,7 +27,8 @@ struct WireStub {
   void write(uint8_t v) { tx.push_back(v); }
   void write(const uint8_t* v,size_t n) { tx.insert(tx.end(),v,v+n); }
   int endTransmission(bool=true) {
-    if ((address==0x20 && expanderDown()) || ((address==0x15 || address==0x38) && failTouch)) return 1;
+    if ((address==0x20 && expanderDown()) || ((address==0x15 || address==0x38) && failTouch) ||
+        (address==0x68 && (failTps || !(expander[2] & 4)))) return 1;
     if (!tx.empty()) reg=tx[0];
     if (address==0x20 && tx.size()>1) {
       writes.push_back(tx);
@@ -32,7 +38,22 @@ struct WireStub {
   }
   int requestFrom(uint8_t a,uint8_t n,uint8_t) {
     rx.clear(); offset=0;
-    if(a==0x20 && !expanderDown()) for(unsigned i=0;i<n;++i) rx.push_back(expander.at(reg+i));
+    if(a==0x20 && !expanderDown()) {
+      if(reg==0 && failInputReads) { --failInputReads; return 0; }
+      if(reg==0 && pgFallsAt && millis()>=pgFallsAt) {
+        expander[0] &= ~(1u << 7);
+        pgFallsAt=0;
+      }
+      for(unsigned i=0;i<n;++i) {
+        uint8_t v=expander.at(reg+i);
+        if(reg+i==0 && pgFloatsHighInSleep && !(expander[2]&4)) v |= 1u<<7;
+        rx.push_back(v);
+      }
+    }
+    if(a==0x68 && !failTps && (expander[2]&4) && n==1) {
+      if(reg==1) rx.push_back(tpsEnable);
+      if(reg==0x0f) rx.push_back(tpsPg);
+    }
     if((a==0x15 || a==0x38) && !failTouch && reg==2) rx.assign(touch.begin(),touch.begin()+n);
     return rx.size();
   }

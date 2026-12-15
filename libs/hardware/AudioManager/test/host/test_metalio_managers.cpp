@@ -17,6 +17,63 @@ static std::vector<uint8_t> wav(uint32_t rate, uint16_t channels, std::initializ
 }
 int main() {
   AudioManager speaker, duplicate;
+  #if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  assert(speaker.begin() && !duplicate.begin());
+  auto data = wav(16000, 1, {1000, -1000, 32767});
+  speaker.setVolume(50);
+  assert(speaker.playBuffer(data.data(), data.size(), false));
+  runTask();
+  assert(!speaker.isPlaying() && speaker.playbackSucceeded());
+  assert(writtenSlots[256] == outputSample(1000, 50));
+  assert(!(freeink::metalioplus::outputLatch() & (1u << freeink::metalioplus::PIN_AMP_ENABLE)));
+  speaker.powerDown();
+  const int opens = uartBegins;
+  uartReply.clear();
+  for (int i = 0; i < 10; ++i) {
+    assert(speaker.playBuffer(data.data(), data.size(), false)); runTask();
+    assert(speaker.playbackSucceeded());
+    speaker.powerDown();
+    assert(txFake.deleted && rxFake.deleted);
+  }
+  assert(uartBegins == opens && audioBus().modeReady);
+  // Streaming decoder sources have no WAV header or known PCM byte count.
+  size_t pos = 44;
+  writtenSlots.clear();
+  assert(speaker.playPcm16([&](uint8_t* dst, size_t n) {
+    n = std::min<size_t>(1, std::min(n, data.size() - pos));
+    memcpy(dst, data.data() + pos, n);
+    pos += n;
+    return static_cast<int>(n);
+  }));
+  runTask();
+  assert(speaker.playbackSucceeded() && writtenSlots[256] == outputSample(1000, 50));
+  assert(speaker.submittedFrames() == 3);
+  speaker.powerDown();
+  assert(speaker.submittedFrames() == 3); // available after worker join
+  assert(speaker.playPcm16([](uint8_t*, size_t) { return -1; }));
+  runTask();
+  assert(!speaker.playbackSucceeded() && speaker.submittedFrames() == 0);
+  speaker.powerDown();
+  assert(speaker.playPcm16([](uint8_t*, size_t) { return 0; }));
+  runTask();
+  assert(!speaker.playbackSucceeded());
+  speaker.powerDown();
+  auto wrongRate = wav(44100, 1, {123});
+  assert(!speaker.playBuffer(wrongRate.data(), wrongRate.size(), false));
+  failWrite = true;
+  assert(speaker.playBuffer(data.data(), data.size(), false)); runTask();
+  assert(!speaker.isPlaying() && !speaker.playbackSucceeded() && !audioBus().modeReady);
+  failWrite = false;
+  uartReply = "SET MODE 1\r\n";
+  assert(speaker.playBuffer(data.data(), data.size(), true)); speaker.stop();
+  assert(uartBegins == opens + 1 && audioBus().modeReady);
+  assert(!speaker.isPlaying() && !speaker.playbackSucceeded());
+  speaker.powerDown();
+  assert(txFake.deleted && rxFake.deleted);
+  assert(freeink::metalioplus::outputLatch() & (1u << freeink::metalioplus::PIN_RADIO_POWER));
+  assert(speaker.begin()); speaker.powerDown();
+  puts("Metalio Plus: ten repeated WAV sessions, missing-clock recovery, stop and shared rail tests passed");
+#else
   Microphone mic, duplicateMic;
   assert(!speaker.play({}, false));
   assert(!speaker.playBuffer(nullptr, 64, false));
@@ -70,4 +127,5 @@ int main() {
   assert(mic.read(pcm, 4) == -1);
   assert(mic.begin()); mic.end();
   puts("Metalio public playback/capture, partial I/O, rate rejection and stop tests passed");
+#endif
 }
