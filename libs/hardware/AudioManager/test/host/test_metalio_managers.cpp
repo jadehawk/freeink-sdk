@@ -46,7 +46,7 @@ int main() {
     return static_cast<int>(n);
   }));
   runTask();
-  assert(speaker.playbackSucceeded() && writtenSlots[256] == outputSample(1000, 50));
+  assert(speaker.playbackSucceeded() && writtenSlots[256] == static_cast<int32_t>(int64_t(outputSample(1000,50))*AudiobookLimiter::GainQ16/65536));
   assert(speaker.submittedFrames() == 3);
   speaker.powerDown();
   assert(speaker.submittedFrames() == 3); // available after worker join
@@ -86,14 +86,41 @@ int main() {
   }));
   runTask();
   assert(speaker.playbackSucceeded() && speaker.submittedFrames() == 3);
-  assert(writtenSlots[256] == outputSample(1000, 50));
+  assert(writtenSlots[256] == static_cast<int32_t>(int64_t(outputSample(1000,50))*AudiobookLimiter::GainQ16/65536));
   speaker.powerDown();
   for (size_t i = beforeBtWrites; i < Wire.writes.size(); ++i) {
     const auto& write = Wire.writes[i];
     if (write[0] == 2) assert(!(write[1] & (1u << freeink::metalioplus::PIN_AMP_ENABLE)));
   }
+  // Actual streaming path, quiet PCM at full volume (fixed +6 dB).
+  auto quietWav = wav(16000, 1, {1000, -1000, 1000});
+  speaker.setVolume(100);
+  pos = 44; writtenSlots.clear();
+  assert(speaker.playPcm16([&](uint8_t* dst, size_t n) {
+    n = std::min(n, quietWav.size() - pos);
+    memcpy(dst, quietWav.data() + pos, n); pos += n;
+    return static_cast<int>(n);
+  }));
+  runTask();
+  assert(speaker.playbackSucceeded() && writtenSlots[256] == 130762000 &&
+         writtenSlots[257] == 130762000 && writtenSlots[258] == -130762000);
+  speaker.powerDown();
+  pos=44;writtenSlots.clear();
+  assert(speaker.playPcm16([&](uint8_t* dst, size_t n) {
+    // Simulate a reported disconnect before a decoded block reaches I2S.
+    n=std::min(n,quietWav.size()-pos);
+    memcpy(dst,quietWav.data()+pos,n);pos+=n;
+    audioBus().headphoneConnected=false;
+    return static_cast<int>(n);
+  }));
+  runTask();
+  assert(!speaker.playbackSucceeded() && speaker.submittedFrames()==0);
+  assert(writtenSlots.size()==256); // Priming silence only.
+  speaker.powerDown();
   assert(selectLocalSpeaker());
-  puts("Metalio Plus streamed PCM to transmitter path with amplifier muted passed");
+  assert(speaker.playBuffer(data.data(), data.size(), false)); runTask();
+  speaker.powerDown();
+  puts("Metalio Plus streamed PCM to transmitter path with amplifier muted and fixed audiobook gain passed");
 #else
   Microphone mic, duplicateMic;
   assert(!speaker.play({}, false));

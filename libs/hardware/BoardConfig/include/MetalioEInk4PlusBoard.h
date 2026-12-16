@@ -117,6 +117,12 @@ inline bool& audioRailUncertain() {
   return uncertain;
 }
 
+// Control-task recovery transaction marker: distinguish a refused preflight
+// from a reset which may actually have interrupted the shared supply.
+inline bool& audioRailCutAttempted() {
+  static bool attempted = false;
+  return attempted;
+}
 constexpr uint16_t AUDIO_RAIL = 1u << PIN_RADIO_POWER;
 constexpr uint16_t AUDIO_LOADS = (1u << PIN_AMP_ENABLE) | (1u << PIN_MOTOR);
 constexpr uint16_t PANEL_RAILS = (1u << PIN_TPS_WAKEUP) | (1u << PIN_TPS_PWRUP) | (1u << PIN_TPS_VCOM_CTRL);
@@ -126,6 +132,7 @@ constexpr uint16_t PANEL_RAILS = (1u << PIN_TPS_WAKEUP) | (1u << PIN_TPS_PWRUP) 
 // output writer may alter the discharge load or raise a panel control line.
 inline bool resetAudioRailWithPanelOff() {
   std::lock_guard<std::mutex> lock(outputMutex());
+  audioRailCutAttempted() = false;
   uint16_t actual = 0, inputs = 0;
   constexpr uint16_t WAKE = 1u << PIN_TPS_WAKEUP;
   constexpr unsigned long PG_TIMEOUT_MS = 500;
@@ -171,6 +178,14 @@ inline bool resetAudioRailWithPanelOff() {
     value = Wire.read();
     return true;
   };
+  auto clearTpsEnable = []() {
+    const freeink::I2cBusLock busLock;
+    Wire.beginTransmission(0x68);
+    Wire.write(uint8_t(0x01)); // ENABLE
+    Wire.write(uint8_t(0x00)); // disable all rails; no active or standby command
+    return Wire.endTransmission() == 0;
+  };
+  bool clearAttempted = false;
   if (awake) {
     delay(50); // same TPS wake settling interval as normal panel power-on
     const auto started = millis();
@@ -179,10 +194,20 @@ inline bool resetAudioRailWithPanelOff() {
           readTps(0x01, enable) && readTps(0x0f, pg)) {
         if ((latch & (PANEL_RAILS | AUDIO_RAIL)) != (WAKE | AUDIO_RAIL)) break;
         // All six rail enable bits and all six power-good bits must be clear.
-        if (!(inputs & (1u << PIN_TPS_PWR_GOOD)) &&
-            !(enable & 0x3f) && !(pg & 0xfa)) {
-          verifiedOff = true;
-          break;
+        if (!(inputs & (1u << PIN_TPS_PWR_GOOD)) && !(pg & 0xfa)) {
+          if (!(enable & 0x3f)) {
+            verifiedOff = true;
+            break;
+          }
+          // PWRUP and VCOM_CTRL are verified low, PG is deasserted,
+          // but ENABLE can retain its last setting after a recent frame.
+          // Explicitly disable the rails in standby, then require a fresh
+          // full readback. Never permit a cut on the strength of the write.
+          if (!clearAttempted) {
+            clearAttempted = true;
+            reportAudioDiagnostic("TPS standby: clearing retained ENABLE bits", enable);
+            if (!clearTpsEnable()) ++readFailures;
+          }
         }
       } else {
         ++readFailures;
@@ -212,6 +237,7 @@ inline bool resetAudioRailWithPanelOff() {
   }
   const uint16_t off = quiet & ~AUDIO_RAIL;
   audioRailUncertain() = true;
+  audioRailCutAttempted() = true;
   const bool cut = writeLatch(off);
   uint16_t low = 0;
   const bool confirmedLow = cut && readRegister(2, low) && !(low & AUDIO_RAIL);

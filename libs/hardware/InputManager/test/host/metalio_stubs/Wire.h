@@ -16,7 +16,8 @@ struct WireStub {
   unsigned failInputReads=0;  // simulate transient input read failures
   bool pgFloatsHighInSleep=false;
   uint8_t tpsEnable=0, tpsPg=0;
-  bool failTps=false;
+  bool failTps=false, tpsEnableStuck=false;
+  unsigned tpsClearWrites=0;
   bool started=false;
   int ends=0;
   bool begin(int,int,uint32_t) { started=true; return true; }
@@ -33,6 +34,10 @@ struct WireStub {
     if (address==0x20 && tx.size()>1) {
       writes.push_back(tx);
       for(size_t i=1;i<tx.size();++i) expander.at(reg+i-1)=tx[i];
+    }
+    if (address==0x68 && tx.size()==2 && reg==1 && tx[1]==0) {
+      ++tpsClearWrites;
+      if (!tpsEnableStuck) tpsEnable=0;
     }
     return 0;
   }

@@ -39,7 +39,8 @@ Experimental local speaker playback is supported via AudioManager (16 kHz, 16-bi
 Tone, SD WAV, MP3 and AAC-LC audiobook playback and guarded warm-reset recovery have
 been verified on Metalio Plus hardware. The experimental headphone path uses the
 external module's transmitter mode, not the ESP Bluetooth stack; its UART protocol
-and speaker isolation have host coverage, but physical headphone playback is pending.
+and speaker isolation have host coverage. Physical headphone playback has
+been verified, but silent reconnect/resume remains a hardware regression target.
 Microphone capture, the 4G modem and the camera connector are not supported yet.
 The charger is left as the hardware configures it.
 
@@ -95,7 +96,35 @@ Bluetooth audio is explicitly enabled independently of page-turner BLE.
 Mode 2 is acknowledged and allowed to settle, and firmware version is queried
 before inquiry; idle confirmed mode is reused across scans. Silent Mode 2
 initialization uses the same guarded shared-rail recovery as Mode 1. Manual
-restart also uses this guard and shared 30-second cooldown. The version can
+restart tries software Mode 2 reinitialization first; only a fully silent
+UART permits guarded recovery. The shared 30-second cooldown applies only
+when a rail cut was attempted. The Bluetooth UI displays the remaining cooldown. If GPIO power-good and PMIC PG confirm inactive rails,
+retained ENABLE bits are explicitly cleared in standby and re-read before
+any cut. UART events are preserved across mode initialization and version
+query; a selected saved device can reuse the module-reported automatic link
+when its name matches. Remote disconnect and SCO events stop unsafe playback;
+the vendor music sequence is reissued on subsequent playback sessions, and
+PCM submission/peak diagnostics distinguish decoder output from radio delivery.
+Saved-device reconnection refreshes music mode again before starting PCM;
+a late SLC (call-control) success also invalidates cached music preparation.
+Explicit re-pair keeps the current Mode 2 UART and uses a fresh inquiry; it
+refuses to issue a conflicting connection while the old link is still reported.
+The UI asks the user to disconnect on the headset and enter pairing mode;
+it does not erase undocumented module bond records. Forget removes only the
+selected SD record.
+The headset-disconnect guide waits for a module-reported loss of link while
+keeping Mode 2 initialized. The vendor does not expose a documented independent
+music-headset disconnect command: the user disconnects on the headset itself.
+Recover Bluetooth tries software Mode 2 first and reconnects the saved peer
+when available; it does not change to Mode 1 or erase saved records. Explicit
+speaker/off actions alone request Mode 1. A failed off request keeps playback
+blocked with the Bluetooth route recoverable.
+The control-task UART watchdog sends the documented GVER query every 10 s,
+with a 2.5 s reply deadline and one retry after 1 s. Two missed replies
+invalidate the locally cached link and pause playback; no rail reset runs
+from the watchdog. A valid reply proves only module responsiveness, not
+A2DP delivery or headset connectivity. Explicit reconnect reinitializes the
+module. The module does not document an end-to-end music acknowledgement. The version can
 be unreported even after a confirmed mode acknowledgement. Scan has a bounded 30-second response window,
 connect 20 seconds. Diagnostic UART lines are escaped and bounded, and scan
 logs summarize bytes, parsed lines and discarded responses. Discovery uses
@@ -103,8 +132,23 @@ vendor-style raw UART reception and newline framing, accepts all valid
 12-hex-digit device addresses without filtering device types or names, and
 lists up to 64 unique devices. Name control characters are handled only
 when producing a display label; embedded NULs terminate the name, not the
-response. The local line buffer remains bounded at 512 bytes. Automatic reconnect
-and persisted device pairing are not implemented.
+response. The local line buffer remains bounded at 512 bytes. The audiobook UI saves the five most recently connected device addresses
+and labels on the SD card. Selecting a saved device initializes Mode 2 if
+needed and attempts direct connection; no scan or automatic reconnect is
+required. The external module owns actual Bluetooth bond information.
+Audiobook PCM uses the normal 0–100 squared volume curve with fixed +6 dB
+gain and a shared-channel block peak limiter, on both output routes. WAV and
+tone playback retain their original gain. The parent firmware saves the last
+selected audio output and offers speaker, automatic reconnect, or ask-on-last-
+Bluetooth startup modes (ask is the default). The last book restores paused,
+never automatically playing, and volume is adjusted live through the existing
+control-center slider row; the watchdog and progress saves continue under
+that sheet. The dedicated player
+uses a bounded metadata parser for ordinary ID3 and MP4 tags, and caches
+up to 400x400 dithered cover pixels in PSRAM (20 KiB maximum). Image conversion
+is performed before playback via the existing JPEG/PNG converters; temporary
+SD files are removed. The player offers tap/drag seeking, chapter selection,
+transport controls; speed and sleep timer remain future work.
 
 To sleep, finish display and storage work, call `display.deepSleep()`, then
 `metalioplus::powerOff()`. `deepSleep()` redraws the sleep image with GC16 on

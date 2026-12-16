@@ -448,6 +448,11 @@ void AudioManager::taskLoopMetalio() {
   // accommodate partial source reads without changing sample alignment.
   uint8_t input[512];
   int32_t slots[256] = {};
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  metalio::AudiobookLimiter limiter;
+  const bool bluetoothStream = metalio::headphoneSelected();
+  uint32_t diagnosticNext = 1, intervalPeak = 0;
+#endif
   const size_t frameBytes = wav_.channels * sizeof(int16_t);
   size_t consumed = 0;
   bool eof = false;
@@ -455,6 +460,9 @@ void AudioManager::taskLoopMetalio() {
   auto writeAll = [&](const void* data, size_t bytes) {
     const auto* p = static_cast<const uint8_t*>(data);
     while (bytes && !stopRequested_) {
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+      if (bluetoothStream && !metalio::headphoneConnected()) return false;
+#endif
       size_t written = 0;
       // ESP-IDF takes milliseconds here, not FreeRTOS ticks. Missing external
       // clocks must time out instead of trapping stop()/powerDown().
@@ -500,10 +508,30 @@ void AudioManager::taskLoopMetalio() {
       slots[i * 2] = metalio::outputSample(left, volume);
       slots[i * 2 + 1] = metalio::outputSample(right, volume);
     }
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+    if (streamingPcm_) limiter.apply(slots, filled / frameBytes * 2);
+    if (bluetoothStream) {
+      for (size_t i = 0; i < filled / frameBytes * 2; ++i) {
+        const int64_t sample = slots[i];
+        const uint32_t magnitude = static_cast<uint32_t>(sample < 0 ? -sample : sample);
+        if (magnitude > intervalPeak) intervalPeak = magnitude;
+      }
+    }
+#endif
     ok = writeAll(slots, filled / frameBytes * 2 * sizeof(int32_t));
     if (ok) {
       consumed += filled;
       submittedFrames_.fetch_add(static_cast<uint32_t>(filled / frameBytes));
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+      if (bluetoothStream && submittedFrames_.load() >= diagnosticNext) {
+        const uint32_t frames = submittedFrames_.load();
+        printf("AUDIO BT PCM: submitted=%lu frames peak=%lu volume=%u gain=%u dB\n",
+               static_cast<unsigned long>(frames), static_cast<unsigned long>(intervalPeak),
+               static_cast<unsigned>(volume), streamingPcm_ ? 6u : 0u);
+        diagnosticNext = frames + 160000; // first block, then every ~10 seconds
+        intervalPeak = 0;
+      }
+#endif
     }
   }
   // Push enough silence to drain the default six DMA descriptors on normal

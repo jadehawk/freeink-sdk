@@ -5550,6 +5550,39 @@ void testFreeInkAppDispatchesScreenActions() {
 
 void noopHandler(const ActionEvent&, void*) {}
 
+// A screen can keep its bounded callback table and consume additional
+// semantic actions returned by route() directly (control-center volume).
+void testControlCenterVolumeManualDispatch() {
+  FakeDrawTarget draw;
+  DeviceContext device{300,120};
+  FreeInkApp<24,6> app(draw,device);
+  for (ActionId action=1;action<=6;++action) app.on(action,noopHandler);
+  app.setScreen([](FreeInkApp<24,6>::ScreenType& screen,void*) {
+    SliderRowProps row;
+    row.label="Volume";row.value="100%";row.sliderValue=100;
+    row.sliderAction=7;row.decrement=8;row.increment=8;
+    row.decrementValue=-1;row.incrementValue=1;
+    sliderRow(screen.frame(),Rect{0,0,300,76},row);
+  },nullptr);
+  app.render();
+  CHECK(!app.handlerOverflowed());
+  InputSnapshot held;
+  held.touchHeld=true;held.touchX=150;held.touchY=48;
+  const auto drag=app.route(held);
+  CHECK_EQ(drag.action,7);
+  CHECK(drag.dragPermille>=490 && drag.dragPermille<=510);
+  InputSnapshot released;
+  released.touchReleased=true;released.touchX=150;released.touchY=48;
+  app.route(released);
+  released.touchX=28;
+  const auto minus=app.route(released);
+  CHECK_EQ(minus.action,8);CHECK_EQ(minus.value,-1);
+  released.touchX=272;
+  const auto plus=app.route(released);
+  CHECK_EQ(plus.action,8);CHECK_EQ(plus.value,1);
+  CHECK(!app.handlerOverflowed());
+}
+
 void testFreeInkAppHandlerOverflowFlag() {
   FakeDrawTarget draw;
   DeviceContext device{100, 100};
@@ -6470,6 +6503,7 @@ int main() {
   testScreenAnchoredLayout();
   testFreeInkAppDispatchesScreenActions();
   testFreeInkAppHandlerOverflowFlag();
+  testControlCenterVolumeManualDispatch();
   testFreeInkAppSharedThemeRefFollowsAtomicSwap();
   testTextArea();
   testCapsuleSlider();
