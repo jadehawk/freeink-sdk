@@ -355,6 +355,13 @@ class FreeInkDisplay {
   void configureVcomTrialStorage(bool (*load)(int&, int&, int&, uint32_t&),
                                  bool (*save)(int, int, int, uint32_t));
   bool vcomTrialSaved() const;
+#if FREEINK_DRIVER_UC8279C
+  // Three fresh readings (~30 s). Returns the saved median, or zero on failure.
+  // Redraw after either outcome because measurement disturbs the image.
+  uint8_t calibrateVcom();
+  uint8_t eegoActiveVcom() const;
+  uint8_t eegoSavedVcom() const;
+#endif
   // How light the panel's four image gray levels look (black, dark, light,
   // white; 0 = black, 255 = white). Even spacing when no driver is selected.
   void imageGrayLevels(uint8_t levels[4]) const;

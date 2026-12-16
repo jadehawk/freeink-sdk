@@ -1415,6 +1415,26 @@ void FreeInkDisplay::refreshVcom() {
   _driver->refreshVcom(_bus);
 }
 
+#if FREEINK_DRIVER_UC8279C
+uint8_t FreeInkDisplay::calibrateVcom() {
+  auto& a4 = uc8279cA4Driver();
+  if (_driver != &a4) return 0;
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  return a4.calibrateVcom(_bus);
+}
+
+uint8_t FreeInkDisplay::eegoActiveVcom() const {
+  auto& a4 = uc8279cA4Driver();
+  return _driver == &a4 ? a4.activeVcom() : 0;
+}
+
+uint8_t FreeInkDisplay::eegoSavedVcom() const {
+  auto& a4 = uc8279cA4Driver();
+  return _driver == &a4 ? a4.savedVcom() : 0;
+}
+#endif
+
 void FreeInkDisplay::deepSleep() {
   cancelGrayscalePass();
   DisplayPmLock pmLock;
