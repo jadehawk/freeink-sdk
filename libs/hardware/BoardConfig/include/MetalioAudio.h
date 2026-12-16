@@ -141,7 +141,17 @@ inline unsigned audioRecoveryCooldownSeconds() {
 
 // Shared by both routes. The display driver checks TPS standby and owns
 // the rail lock; a caller must release UART and stop I2S before asking.
+using AudioRailRecoveryPermission = bool (*)();
+inline AudioRailRecoveryPermission& audioRailRecoveryPermission() {
+  static AudioRailRecoveryPermission permission = nullptr;
+  return permission;
+}
 inline bool recoverPlusAudioRail(const char* reason, unsigned detail = 0) {
+  const auto permission = audioRailRecoveryPermission();
+  if (permission && !permission()) {
+    metalioplus::reportAudioDiagnostic("Shared-rail recovery deferred while Wi-Fi is active");
+    return false;
+  }
   auto& b = audioBus();
   const auto recover = metalioplus::audioRailRecovery();
   if (!recover || b.txEnabled || b.rxEnabled || b.headphoneUartOpen ||
@@ -737,6 +747,212 @@ inline bool selectLocalSpeaker(bool initialize = true) {
   b.headphones=true;
   return false;
 }
+// Application-task-only automatic route recovery. Unlike the explicit setup
+// menu, the retry never waits in a UART loop or attempts a shared rail reset.
+enum class RouteRecoveryResult { Pending, Connected, Speaker, Failed };
+struct RouteRecovery {
+  enum Phase { Idle, TxSettle, Mode2Ack, Mode2Settle, AutoLink, Connect,
+               ScoSettle, MusicSettle, RxSettle, Mode1Ack };
+  Phase phase=Idle;
+  uint32_t at=0;
+  char address[13]{}, name[64]{};
+};
+inline RouteRecovery& routeRecovery() { static RouteRecovery r; return r; }
+inline void recoveryPhase(RouteRecovery::Phase phase) {
+  auto& r=routeRecovery(); r.phase=phase; r.at=millis();
+}
+inline void cancelRouteRecovery() {
+  auto& r=routeRecovery();
+  if (r.phase==RouteRecovery::Idle) return;
+  r.phase=RouteRecovery::Idle;
+  auto& b=audioBus();
+  closeHeadphoneUart(); resetHeadphoneConnection();
+  b.headphoneModeReady=false; b.modeReady=false;
+}
+inline RouteRecoveryResult failRouteRecovery() {
+  cancelRouteRecovery();
+  metalioplus::reportAudioDiagnostic("Automatic audio recovery failed; playback paused");
+  return RouteRecoveryResult::Failed;
+}
+inline RouteRecoveryResult beginRecoverySpeaker() {
+  auto& b=audioBus();
+  recoveryPhase(RouteRecovery::RxSettle);
+  closeHeadphoneUart();resetHeadphoneConnection();
+  b.headphoneModeReady=false;b.modeReady=false;
+  if (!setAmplifier(false) || !openHeadphoneUart() ||
+      !headphoneSend("AT+RX=2\r\n")) return failRouteRecovery();
+  return RouteRecoveryResult::Pending;
+}
+inline RouteRecoveryResult beginRouteRecovery(const char* address,const char* name,bool reconnect) {
+  auto& b=audioBus();auto& r=routeRecovery();
+  if (!b.headphones || b.speaker || b.microphone || b.txEnabled || b.rxEnabled)
+    return RouteRecoveryResult::Failed;
+  snprintf(r.address,sizeof(r.address),"%s",address?address:"");
+  snprintf(r.name,sizeof(r.name),"%s",name?name:"");
+  if (!reconnect || !validHeadphoneAddress(r.address)) return beginRecoverySpeaker();
+  metalioplus::reportAudioDiagnostic("Automatic headset reconnect");
+  if (!headphoneReady()) {
+    closeHeadphoneUart();resetHeadphoneConnection();b.headphoneModeReady=false;
+    if (!openHeadphoneUart() || !headphoneSend("AT+TX=1\r\n")) return beginRecoverySpeaker();
+    recoveryPhase(RouteRecovery::TxSettle);
+  } else {
+    scheduleHeadphoneProbe();recoveryPhase(RouteRecovery::AutoLink);
+  }
+  return RouteRecoveryResult::Pending;
+}
+inline RouteRecoveryResult serviceRouteRecovery() {
+  auto& r=routeRecovery();auto& b=audioBus();
+  if (r.phase==RouteRecovery::Idle) return RouteRecoveryResult::Failed;
+  const uint32_t elapsed=millis()-r.at;
+  bool mode2=false,mode1=false,error=false,disconnected=false;
+  char line[sizeof(b.headphoneLine)];
+  for (unsigned i=0;i<8 && readHeadphoneLine(line,sizeof(line));++i) {
+    traceHeadphoneLine("RECOVERY",line);observeHeadphoneEvent(line);
+    const char* p=line;while (*p==' ' || *p=='\t') ++p;
+    mode2|=!strcmp(p,"SET MODE 2");mode1|=!strcmp(p,"SET MODE 1");
+    error|=!strcmp(p,"ERROR")||!strcmp(p,"FAIL");
+    disconnected|=headphoneDisconnectEvent(line);
+  }
+  switch(r.phase) {
+    case RouteRecovery::TxSettle:
+      if (elapsed>=700) {
+        if (!headphoneSend("AT+MODE=2\r\n")) return beginRecoverySpeaker();
+        recoveryPhase(RouteRecovery::Mode2Ack);
+      }
+      break;
+    case RouteRecovery::Mode2Ack:
+      if (mode2) {b.headphoneModeReady=true;recoveryPhase(RouteRecovery::Mode2Settle);}
+      else if (error || elapsed>=2500) return beginRecoverySpeaker();
+      break;
+    case RouteRecovery::Mode2Settle:
+      if (elapsed>=1200) recoveryPhase(RouteRecovery::AutoLink);
+      break;
+    case RouteRecovery::AutoLink:
+      if (b.headphoneLinkUp) {
+        if (strcmp(r.address,b.headphonePeerAddress) &&
+            (!r.name[0] || strcmp(r.name,b.headphoneAutoName))) return beginRecoverySpeaker();
+      } else {
+        if (b.headphoneAutoName[0] && elapsed<5000) break;
+        b.headphoneAutoName[0]=b.headphonePeerAddress[0]=0;
+        char command[32];snprintf(command,sizeof(command),"AT+CONNECT=%s\r\n",r.address);
+        if (!headphoneSend(command)) return beginRecoverySpeaker();
+        recoveryPhase(RouteRecovery::Connect);break;
+      }
+      if (!headphoneSend("AT+BTSCO=0\r\n")) return beginRecoverySpeaker();
+      recoveryPhase(RouteRecovery::ScoSettle);break;
+    case RouteRecovery::Connect:
+      if (disconnected || error || elapsed>=20000) return beginRecoverySpeaker();
+      if (b.headphoneLinkUp) {
+        if (b.headphoneAutoName[0] && strcmp(r.name,b.headphoneAutoName)) return beginRecoverySpeaker();
+        if (!headphoneSend("AT+BTSCO=0\r\n")) return beginRecoverySpeaker();
+        recoveryPhase(RouteRecovery::ScoSettle);
+      }
+      break;
+    case RouteRecovery::ScoSettle:
+      if (!b.headphoneLinkUp) return beginRecoverySpeaker();
+      if (elapsed>=200) {
+        if (!headphoneSend("AT+PP=1\r\n")) return beginRecoverySpeaker();
+        recoveryPhase(RouteRecovery::MusicSettle);
+      }
+      break;
+    case RouteRecovery::MusicSettle:
+      if (!b.headphoneLinkUp) return beginRecoverySpeaker();
+      if (elapsed>=500) {
+        if (b.headphoneSco) return beginRecoverySpeaker();
+        snprintf(b.headphonePeerAddress,sizeof(b.headphonePeerAddress),"%s",r.address);
+        b.headphoneMusicPrepared=true;b.headphoneConnected=true;
+        scheduleHeadphoneProbe();r.phase=RouteRecovery::Idle;
+        metalioplus::reportAudioDiagnostic("Automatic headset reconnect succeeded");
+        return RouteRecoveryResult::Connected;
+      }
+      break;
+    case RouteRecovery::RxSettle:
+      if (elapsed>=700) {
+        if (!headphoneSend("AT+MODE=1\r\n")) return failRouteRecovery();
+        recoveryPhase(RouteRecovery::Mode1Ack);
+      }
+      break;
+    case RouteRecovery::Mode1Ack:
+      if (mode1) {
+        closeHeadphoneUart();resetHeadphoneConnection();
+        b.headphoneModeReady=false;b.headphones=false;b.modeReady=true;
+        b.headphoneVersion[0]=0;r.phase=RouteRecovery::Idle;
+        metalioplus::reportAudioDiagnostic("Automatic speaker fallback confirmed");
+        return RouteRecoveryResult::Speaker;
+      }
+      if (error || elapsed>=2500) return failRouteRecovery();
+      break;
+    default:return failRouteRecovery();
+  }
+  return RouteRecoveryResult::Pending;
+}
+// Idle speaker preparation: no I2S allocation, no amplifier, no Bluetooth
+// commands or shared-rail resets. Never disrupt the display or networking
+// just to prepare idle audio; on-demand playback can recover if permitted.
+enum class SpeakerWarmupResult { Pending, Ready, Failed };
+struct SpeakerWarmup {
+  enum Phase { Idle, RxSettle, ModeAck, RetryWait };
+  Phase phase=Idle;
+  uint32_t at=0;
+  unsigned attempts=0;
+};
+inline SpeakerWarmup& speakerWarmup() { static SpeakerWarmup w; return w; }
+inline void cancelSpeakerWarmup() {
+  auto& w=speakerWarmup();
+  if(w.phase==SpeakerWarmup::Idle)return;
+  w.phase=SpeakerWarmup::Idle;
+  closeHeadphoneUart();audioBus().modeReady=false;
+}
+inline SpeakerWarmupResult endSpeakerWarmup(bool ready) {
+  closeHeadphoneUart();speakerWarmup().phase=SpeakerWarmup::Idle;
+  audioBus().modeReady=ready;
+  metalioplus::reportAudioDiagnostic(ready?"Speaker boot preparation ready":"Speaker boot preparation failed; will retry on playback");
+  return ready?SpeakerWarmupResult::Ready:SpeakerWarmupResult::Failed;
+}
+inline SpeakerWarmupResult sendWarmupRx() {
+  auto& w=speakerWarmup();
+  drainHeadphoneInput();
+  ++w.attempts;
+  if(!headphoneSend("AT+RX=2\r\n"))return endSpeakerWarmup(false);
+  w.phase=SpeakerWarmup::RxSettle;w.at=millis();
+  return SpeakerWarmupResult::Pending;
+}
+inline SpeakerWarmupResult beginSpeakerWarmup() {
+  auto& b=audioBus();auto& w=speakerWarmup();
+  if(b.headphones||b.speaker||b.microphone||b.txEnabled||b.rxEnabled||
+     routeRecovery().phase!=RouteRecovery::Idle)return SpeakerWarmupResult::Failed;
+  if(b.modeReady)return SpeakerWarmupResult::Ready;
+  if(w.phase!=SpeakerWarmup::Idle)return SpeakerWarmupResult::Pending;
+  if(!ensureBooted()||!setAmplifier(false)||!openHeadphoneUart())return SpeakerWarmupResult::Failed;
+  w=SpeakerWarmup{};
+  metalioplus::reportAudioDiagnostic("Preparing speaker mode in background");
+  return sendWarmupRx();
+}
+inline SpeakerWarmupResult serviceSpeakerWarmup() {
+  auto& w=speakerWarmup();auto& b=audioBus();
+  if(w.phase==SpeakerWarmup::Idle)return b.modeReady?SpeakerWarmupResult::Ready:SpeakerWarmupResult::Failed;
+  const uint32_t elapsed=millis()-w.at;
+  char line[sizeof(b.headphoneLine)];size_t length=0;
+  bool ack=false,error=false;
+  for(unsigned i=0;i<8&&readHeadphoneLine(line,sizeof(line),&length);++i){
+    traceHeadphoneLine("WARMUP",line,length);
+    if(strlen(line)!=length)continue;
+    const char* p=line;while(*p==' '||*p=='\t')++p;
+    ack|=!strcmp(p,"SET MODE 1");
+    error|=!strcmp(p,"ERROR")||!strcmp(p,"FAIL");
+  }
+  if(w.phase==SpeakerWarmup::RxSettle&&elapsed>=700){
+    if(!headphoneSend("AT+MODE=1\r\n"))return endSpeakerWarmup(false);
+    w.phase=SpeakerWarmup::ModeAck;w.at=millis();
+  }else if(w.phase==SpeakerWarmup::ModeAck){
+    if(ack)return endSpeakerWarmup(true);
+    if(error||elapsed>=1000){
+      if(w.attempts<2){w.phase=SpeakerWarmup::RetryWait;w.at=millis();}
+      else return endSpeakerWarmup(false);
+    }
+  }else if(w.phase==SpeakerWarmup::RetryWait&&elapsed>=200)return sendWarmupRx();
+  return SpeakerWarmupResult::Pending;
+}
 #endif
 
 inline void destroyAudioBus() {
@@ -760,6 +976,7 @@ inline bool acquireAudio(const void* owner, bool input) {
     if (!ensureBooted() || !setAmplifier(false)) return false;
     // CloudZao board config: mode 1 supplies the 16 kHz I2S clocks.
 #if FREEINK_DEVICE_METALIO_EINK4_PLUS
+    cancelSpeakerWarmup();
     if (!configurePlusAudioMode() || (!input && !ensureHeadphoneMusicForPlayback())) return false;
 #else
     b.uart.begin(115200, SERIAL_8N1, 47, 48);

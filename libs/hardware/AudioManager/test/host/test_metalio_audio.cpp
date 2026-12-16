@@ -559,6 +559,79 @@ int main() {
   assert(prepareHeadphoneMode());
   assert(headphoneReady() && headphoneSelected());
   assert(selectLocalSpeaker(false));
+  // The automatic route state machine never advances the clock on a service
+  // call. Simulate a lost I2S mode, a successful retry, a timeout and fallback.
+  uartReply="SET MODE 1\r\n";uartConnectReply="CONNECT SUCCESS\r\n";
+  assert(prepareHeadphoneMode() && connectHeadphones("001122334455","Test Headphones"));
+  invalidateAudioMode();
+  using Result=RouteRecoveryResult;
+  auto runRecovery=[&](){
+    Result result=Result::Pending;
+    for(unsigned i=0;i<3500&&result==Result::Pending;++i){
+      const auto before=millis();result=serviceRouteRecovery();assert(millis()==before);
+      delay(10);
+    }
+    return result;
+  };
+  assert(beginRouteRecovery("001122334455","Test Headphones",true)==Result::Pending);
+  assert(runRecovery()==Result::Connected && headphoneConnected());
+  observeHeadphoneEvent("REMOTE DISCON");
+  uartCommands.clear();uartConnectReply.clear();
+  assert(beginRouteRecovery("001122334455","Test Headphones",true)==Result::Pending);
+  assert(runRecovery()==Result::Speaker && !headphoneSelected() && audioBus().modeReady);
+  assert(uartCommands.find("AT+CONNECT=001122334455\r\n")!=std::string::npos);
+  assert(uartCommands.find("AT+CONNECT=",uartCommands.find("AT+CONNECT=")+1)==std::string::npos);
+  assert(uartCommands.find("AT+MODE=1\r\n")!=std::string::npos);
+  assert(prepareHeadphoneMode());
+  uartReply="ERROR\r\n";
+  assert(beginRouteRecovery("","",false)==Result::Pending);
+  assert(runRecovery()==Result::Failed && headphoneSelected() && !headphoneConnected());
+  assert(!acquireAudio(&owner,false));
+  assert(prepareHeadphoneMode());
+  assert(beginRouteRecovery("","",false)==Result::Pending);
+  cancelRouteRecovery();
+  assert(!audioBus().headphoneUartOpen && !headphoneConnected());
+  assert(selectLocalSpeaker(false));
+  // Boot preparation configures only Mode 1. It does not open I2S, turn on
+  // the amplifier or issue transmitter/connection commands.
+  using Warm=SpeakerWarmupResult;
+  uartReply="SET MODE 1\r\n";uartCommands.clear();
+  auto runWarm=[&](){
+    Warm result=Warm::Pending;
+    for(unsigned i=0;i<3500&&result==Warm::Pending;++i){
+      const auto before=millis();result=serviceSpeakerWarmup();
+      assert(millis()==before);
+      delay(10);
+    }
+    return result;
+  };
+  assert(beginSpeakerWarmup()==Warm::Pending);
+  assert(runWarm()==Warm::Ready&&!headphoneSelected()&&audioBus().modeReady);
+  assert(!audioBus().tx&&!audioBus().rx&&!audioBus().headphoneUartOpen);
+  assert(!(outputLatch()&(1u<<PIN_AMP_ENABLE)));
+  assert(uartCommands=="AT+RX=2\r\nAT+MODE=1\r\n");
+  uartCommands.clear();assert(acquireAudio(&owner,false));releaseAudio(&owner,false);
+  assert(uartCommands.empty()); // already initialized
+  invalidateAudioMode();assert(beginSpeakerWarmup()==Warm::Pending);
+  cancelSpeakerWarmup();assert(!audioBus().headphoneUartOpen&&!audioBus().modeReady);
+  // A wrong-mode/explicit error must not cause a rail cut.
+  uartReply="ERROR\r\n";const auto beforeWarmRail=audioBus().lastRailRecovery;
+  assert(beginSpeakerWarmup()==Warm::Pending);assert(runWarm()==Warm::Failed);
+  assert(audioBus().lastRailRecovery==beforeWarmRail&&!audioBus().modeReady);
+  // Fully silent UART must not cycle the shared rail in the background.
+  delay(31000);uartReply.clear();
+  audioRailRecovery()=[]()->bool {uartReply="SET MODE 1\r\n";return true;};
+  assert(beginSpeakerWarmup()==Warm::Pending);assert(runWarm()==Warm::Failed);
+  assert(!audioBus().modeReady&&!headphoneSelected()&&audioBus().lastRailRecovery==beforeWarmRail);
+  // Explicit recovery is also prohibited while networking owns the rail.
+  audioRailRecoveryPermission()=[](){return false;};
+  assert(!recoverPlusAudioRail("test network guard"));
+  assert(audioBus().lastRailRecovery==beforeWarmRail);
+  audioRailRecoveryPermission()=nullptr;
+  assert(recoverPlusAudioRail("test explicit recovery"));
+  assert(audioBus().lastRailRecovery!=beforeWarmRail);
+  puts("Metalio Plus non-disruptive boot preparation and network rail guard passed");
+  puts("Metalio Plus automatic reconnect, timeout, confirmed fallback and cancellation passed");
   puts("Metalio Plus nonblocking UART health, retry, timeout, stale reply and disconnect tests passed");
   puts("Metalio Plus disconnect preserves transmitter, recovery and failed-off safeguards passed");
 #endif
