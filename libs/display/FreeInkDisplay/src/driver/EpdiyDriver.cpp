@@ -231,11 +231,27 @@ bool g_builtinInk = false;
 enum class Draw : uint8_t {
   Gc16Reinforced,  // trimmed transitions with gentle black/white same-color reinforcement
   Gc16All,      // every pixel, unchanged ones included: each is driven through black and back
+  Gc16Clean,    // white pass, then draw from white
   Tuned,        // calibration table: changed pixels cleared to white, then driven to their level
   TunedClean,   // one black/white clear cycle, then every pixel from white with the calibration table
   TunedCleanFromFront,  // one black/white clear cycle, then every pixel from white, except that a pixel
                         // turning white is cleared from its recorded level
 };
+
+// Preserve the pending frame while driving the unknown pre-boot glass to white.
+EpdDrawError whitePass(const EpdWaveform* waveform, int temperature) {
+  const uint32_t n = static_cast<uint32_t>(epd_width()) * epd_height() / 2;
+  auto* frame = static_cast<uint8_t*>(heap_caps_malloc(n, MALLOC_CAP_SPIRAM));
+  if (!frame) return EPD_DRAW_FAILED_ALLOC;
+  memcpy(frame, g_hl.front_fb, n);
+  memset(g_hl.front_fb, 0xFF, n);
+  epd_hl_waveform(&g_hl, &MY_WAVEFORM);
+  const auto err = epd_hl_update_screen_from_white(&g_hl, MODE_GC16, temperature);
+  epd_hl_waveform(&g_hl, waveform);
+  memcpy(g_hl.front_fb, frame, n);
+  heap_caps_free(frame);
+  return err;
+}
 
 void drawFront(Draw how) {
   xSemaphoreTake(g_powerLock, portMAX_DELAY);
@@ -277,6 +293,10 @@ void drawFront(Draw how) {
       case Draw::Tuned:
         return epd_hl_update_screen_full(&g_hl, MODE_GC16, temperature);
       case Draw::TunedClean: {
+        if (g_firstFrameAllPixels) {
+          const auto err = whitePass(waveform, temperature);
+          if (err != EPD_DRAW_SUCCESS) return err;
+        }
         const enum EpdDrawError cleared = epd_clear_once_checked();
         return cleared == EPD_DRAW_SUCCESS ? epd_hl_update_screen_from_white(&g_hl, MODE_GC16, temperature) : cleared;
       }
@@ -302,6 +322,10 @@ void drawFront(Draw how) {
                     : epd_hl_update_screen(&g_hl, MODE_GC16, temperature);
       case Draw::Gc16All:
         return epd_hl_update_screen_full(&g_hl, MODE_GC16, temperature);
+      case Draw::Gc16Clean: {
+        const auto err = whitePass(waveform, temperature);
+        return err == EPD_DRAW_SUCCESS ? epd_hl_update_screen_from_white(&g_hl, MODE_GC16, temperature) : err;
+      }
     }
     return EPD_DRAW_SUCCESS;
   };
@@ -317,8 +341,8 @@ void drawFront(Draw how) {
     if (err != EPD_DRAW_SUCCESS) g_resyncPending = true;
   }
   // The rails drop kPowerHoldUs after the last frame (see kPowerHoldUs).
-  esp_timer_start_once(g_powerOffTimer, kPowerHoldUs);
-  static const char* const kDrawNames[] = {"GC16 reinforced", "GC16 all", "tuned", "tuned clean",
+  if (!g_powerOffTimer || esp_timer_start_once(g_powerOffTimer, kPowerHoldUs) != ESP_OK) powerOffLocked();
+  static const char* const kDrawNames[] = {"GC16 reinforced", "GC16 all", "GC16 clean", "tuned", "tuned clean",
                                            "tuned clean from front"};
   const int64_t endUs = esp_timer_get_time();
   LOG_INF(TAG, "%s frame: %lld ms (power on %lld, waveform %lld) waveform=%s skipped=%d+%d result=0x%x",
@@ -328,8 +352,9 @@ void drawFront(Draw how) {
           static_cast<unsigned>(err));
   g_glassMatchesFront = err == EPD_DRAW_SUCCESS;
   if (err == EPD_DRAW_SUCCESS) {
-    g_deepInk = how == Draw::Gc16All;
-    g_builtinInk = how == Draw::Gc16All || how == Draw::Gc16Reinforced;
+    g_firstFrameAllPixels = false;
+    g_deepInk = how == Draw::Gc16All || how == Draw::Gc16Clean;
+    g_builtinInk = g_deepInk || how == Draw::Gc16Reinforced;
   }
   if (err != EPD_DRAW_SUCCESS) LOG_ERR(TAG, "EPDiy update failed: 0x%x", static_cast<unsigned>(err));
   xSemaphoreGive(g_powerLock);
@@ -361,9 +386,7 @@ void EpdiyDriver::begin(EpdBus& bus) {
   g_hl = epd_hl_init(&MY_WAVEFORM);
   // Skip leading phases only when none of the selected transitions drive a pixel.
   epd_set_leading_skip(true);
-  // The glass is not cleared here: the first frame drives every pixel (see
-  // g_firstFrameAllPixels), and a pixel that stays white is driven through
-  // black and back.
+  // The first refresh clears the unknown glass before drawing the new frame.
   epd_hl_set_all_white(&g_hl);
   g_firstFrameAllPixels = true;
   metalioplus::audioRailRecovery() = recoverAudioRail;
@@ -496,12 +519,11 @@ void EpdiyDriver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, R
   // of earlier frames.
   Draw how = mode == RefreshMode::Fast ? Draw::Gc16Reinforced : Draw::Gc16All;
   if (g_firstFrameAllPixels || g_resyncPending) {
-    how = Draw::Gc16All;
+    how = g_firstFrameAllPixels ? Draw::Gc16Clean : Draw::Gc16All;
   } else if (mode == RefreshMode::Fast && changed == 0 && g_glassMatchesFront) {
     return;  // nothing to drive; skip the TPS65185 power-up
   }
   g_resyncPending = false;
-  g_firstFrameAllPixels = false;
 
   drawFront(how);
 }
@@ -540,11 +562,11 @@ void EpdiyDriver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, cons
   // One waveform for the staged base and grey pixels, using the base refresh mode.
   Draw how = Draw::Gc16Reinforced;
   if (g_basePending) {
-    if (g_baseMode != RefreshMode::Fast || g_firstFrameAllPixels || g_resyncPending) how = Draw::Gc16All;
+    if (g_baseMode != RefreshMode::Fast || g_resyncPending) how = Draw::Gc16All;
     g_resyncPending = false;
-    g_firstFrameAllPixels = false;
     g_basePending = false;
   }
+  if (g_firstFrameAllPixels) how = Draw::Gc16Clean;
   drawFront(how);
 }
 
@@ -635,9 +657,8 @@ bool EpdiyDriver::displayGray16Image(EpdBus& bus, const uint8_t* levels, bool tu
   // cleared screen, so its levels are the table's own.
   Draw how = g_tuned ? (fast ? Draw::Tuned : Draw::TunedClean) : (fast ? Draw::Gc16Reinforced : Draw::Gc16All);
   if (g_firstFrameAllPixels) {
-    how = g_tuned ? Draw::TunedClean : Draw::Gc16All;
+    how = g_tuned ? Draw::TunedClean : Draw::Gc16Clean;
     g_resyncPending = false;
-    g_firstFrameAllPixels = false;
   } else if (g_resyncPending) {
     how = Draw::Gc16All;
     g_resyncPending = false;

@@ -17,7 +17,7 @@ code=r'''
 #include <cstring>
 struct EpdBus {};
 enum class RefreshMode {Full,Half,Fast};
-enum class Draw {Gc16Reinforced,Gc16All,Tuned,TunedClean,TunedCleanFromFront};
+enum class Draw {Gc16Reinforced,Gc16All,Gc16Clean,Tuned,TunedClean,TunedCleanFromFront};
 static bool g_started=true,g_basePending,g_resyncPending,g_firstFrameAllPixels,g_glassMatchesFront=true;
 static unsigned changed,calls;
 static Draw last;
@@ -36,7 +36,7 @@ struct EpdiyDriver {
 '''+tone+r'''
 static void drawFront(Draw how) {
  calls++;last=how;g_glassMatchesFront=drawOk;
- if(drawOk){g_deepInk=how==Draw::Gc16All;g_builtinInk=g_deepInk||how==Draw::Gc16Reinforced;}
+ if(drawOk){g_firstFrameAllPixels=false;g_deepInk=how==Draw::Gc16All||how==Draw::Gc16Clean;g_builtinInk=g_deepInk||how==Draw::Gc16Reinforced;}
 }
 '''+source[a:b]+gray+r'''
 int main() {
@@ -48,7 +48,8 @@ int main() {
  g_glassMatchesFront=true;
  run(RefreshMode::Half);assert(calls==1 && last==Draw::Gc16All);
  run(RefreshMode::Full);assert(calls==1 && last==Draw::Gc16All);
- g_firstFrameAllPixels=true;run(RefreshMode::Fast);assert(calls==1 && last==Draw::Gc16All && !g_firstFrameAllPixels);
+ g_firstFrameAllPixels=true;drawOk=false;run(RefreshMode::Fast);assert(calls==1 && last==Draw::Gc16Clean && g_firstFrameAllPixels);
+ drawOk=true;run(RefreshMode::Fast);assert(calls==1 && last==Draw::Gc16Clean && !g_firstFrameAllPixels);
  g_resyncPending=true;run(RefreshMode::Fast);assert(calls==1 && last==Draw::Gc16All && !g_resyncPending);
  g_basePending=true;changed=1;run(RefreshMode::Fast);assert(!g_basePending);
  g_started=false;run(RefreshMode::Fast);assert(calls==0);
@@ -87,3 +88,49 @@ with tempfile.TemporaryDirectory(prefix='epdiy-policy-') as tmp:
  p=Path(tmp);(p/'test.cpp').write_text(code)
  subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(p/'test.cpp'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)
+
+# Exercise the actual white pass, including allocation and draw failures.
+white=source[source.index('EpdDrawError whitePass('):source.index('void drawFront(Draw how)')]
+white_code=r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+enum EpdDrawError { EPD_DRAW_SUCCESS, EPD_DRAW_FAILED_ALLOC, EPD_DRAW_FAILED };
+using EpdWaveform=int;
+static EpdWaveform MY_WAVEFORM=0, tuned=1;
+static const EpdWaveform* selected=&tuned;
+static constexpr int MODE_GC16=0, MALLOC_CAP_SPIRAM=0;
+static uint8_t pixels[]={0x12,0x34,0x56,0x78};
+static struct {uint8_t* front_fb;} g_hl{pixels};
+static bool allocFail=false, drawFail=false;
+static int draws=0, frees=0;
+static int epd_width(){return 4;}
+static int epd_height(){return 2;}
+static void* heap_caps_malloc(size_t size,int){return allocFail?nullptr:malloc(size);}
+static void heap_caps_free(void* p){++frees;free(p);}
+static void epd_hl_waveform(void*,const EpdWaveform* wave){selected=wave;}
+static EpdDrawError epd_hl_update_screen_from_white(void*,int,int){
+  ++draws;assert(selected==&MY_WAVEFORM);
+  for(auto px:pixels)assert(px==0xFF);
+  return drawFail?EPD_DRAW_FAILED:EPD_DRAW_SUCCESS;
+}
+"""+white+r"""
+int main(){
+  const uint8_t expected[]={0x12,0x34,0x56,0x78};
+  allocFail=true;
+  assert(whitePass(&tuned,25)==EPD_DRAW_FAILED_ALLOC && draws==0 && frees==0);
+  assert(memcmp(pixels,expected,4)==0 && selected==&tuned);
+  allocFail=false;drawFail=true;
+  assert(whitePass(&tuned,25)==EPD_DRAW_FAILED && draws==1 && frees==1);
+  assert(memcmp(pixels,expected,4)==0 && selected==&tuned);
+  drawFail=false;
+  assert(whitePass(&tuned,25)==EPD_DRAW_SUCCESS && draws==2 && frees==2);
+  assert(memcmp(pixels,expected,4)==0 && selected==&tuned);
+}
+"""
+with tempfile.TemporaryDirectory(prefix='epdiy-white-') as tmp:
+ p=Path(tmp);(p/'test.cpp').write_text(white_code)
+ subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror',str(p/'test.cpp'),'-o',str(p/'test')],check=True)
+ subprocess.run([str(p/'test')],check=True)
+ print('White pass: allocation failure, drawing failure and frame restoration passed')
