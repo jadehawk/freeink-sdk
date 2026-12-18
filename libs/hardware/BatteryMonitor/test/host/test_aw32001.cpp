@@ -97,6 +97,24 @@ int main() {
   CHECK(!bm.isExternalPowerPresent(&known) && !known);
   CHECK(!bm.readStatus().chargingKnown);
 
+  CHECK(loggedInfos == 1 && loggedErrors == 0);
+  CHECK(std::strcmp(lastLog, "Detected charger: AW32001 (I2C 0x49)") == 0);
+
+  // Simulate a fresh boot where neither candidate answers.
+  activeChargerState = {};
+  CHECK(!BatteryMonitor::configureCharger());
+  CHECK(loggedInfos == 1 && loggedErrors == 1);
+  CHECK(std::strcmp(lastLog, "Charger not detected (SGM41562 or AW32001)") == 0);
+  CHECK(!BatteryMonitor::configureCharger());
+  CHECK(loggedInfos == 1 && loggedErrors == 1);
+
+  // An unrelated chip at the AW address must not be reported as an AW32001.
+  activeChargerState = {};
+  present = true;
+  regs[0x0A] = 0x00;
+  CHECK(!BatteryMonitor::configureCharger());
+  CHECK(loggedInfos == 1 && loggedErrors == 2);
+
   std::printf("%d checks, %d failures\n", checksRun, checksFailed);
   return checksFailed == 0 ? 0 : 1;
 }

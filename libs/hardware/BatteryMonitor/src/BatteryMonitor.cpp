@@ -24,6 +24,9 @@ static bool eegoUsesSdSwitch() { return BoardConfig::isEegoA4() && BoardConfig::
 
 #if FREEINK_BATTERY_I2C_GAUGE
 #include <Wire.h>
+#if FREEINK_DEVICE_PICCO
+#include <Logging.h>
+#endif
 #if FREEINK_DEVICE_WS397
 #include <Axp2101.h>
 #endif
@@ -152,10 +155,20 @@ const ActiveCharger& activeCharger() {
   c.type = g.chargerType;
   if (g.chargerAddr != 0 && g.chargerType == BoardConfig::ChargerType::Sgm41562) {
     uint8_t probe = 0;
-    if (!readReg8(g.chargerAddr, SGM41562_REG_STATUS, probe) &&
-        readReg8(AW32001_ADDR, AW32001_REG_CHIP_ID, probe) && probe == AW32001_CHIP_ID) {
+    if (readReg8(g.chargerAddr, SGM41562_REG_STATUS, probe)) {
+#if FREEINK_DEVICE_PICCO
+      LOG_INF("BAT", "Detected charger: SGM41562 (I2C 0x%02X)", static_cast<unsigned>(c.addr));
+#endif
+    } else if (readReg8(AW32001_ADDR, AW32001_REG_CHIP_ID, probe) && probe == AW32001_CHIP_ID) {
       c.addr = AW32001_ADDR;
       c.type = BoardConfig::ChargerType::Aw32001;
+#if FREEINK_DEVICE_PICCO
+      LOG_INF("BAT", "Detected charger: AW32001 (I2C 0x%02X)", static_cast<unsigned>(c.addr));
+#endif
+    } else {
+#if FREEINK_DEVICE_PICCO
+      LOG_ERR("BAT", "Charger not detected (SGM41562 or AW32001)");
+#endif
     }
   }
   c.resolved = true;

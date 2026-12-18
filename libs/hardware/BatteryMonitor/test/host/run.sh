@@ -17,12 +17,12 @@ c++ -std=c++17 -Wall -Wextra -Werror \
 c++ -std=c++17 -Wall -Wextra -Werror \
   -DFREEINK_DEVICE_PICCO=1 \
   -Istubs -I../../include -I../../../BoardConfig/include -I../../../XteinkDetect/test/host/stubs \
-  test_sgm41562.cpp -o "$BUILD_DIR/test_sgm41562"
+  -idirafter ../../../InputManager/test/host/gt911_stubs test_sgm41562.cpp -o "$BUILD_DIR/test_sgm41562"
 "$BUILD_DIR/test_sgm41562"
 c++ -std=c++17 -Wall -Wextra -Werror \
   -DFREEINK_DEVICE_PICCO=1 \
   -Istubs -I../../include -I../../../BoardConfig/include -I../../../XteinkDetect/test/host/stubs \
-  test_aw32001.cpp -o "$BUILD_DIR/test_aw32001"
+  -idirafter ../../../InputManager/test/host/gt911_stubs test_aw32001.cpp -o "$BUILD_DIR/test_aw32001"
 "$BUILD_DIR/test_aw32001"
 c++ -std=c++17 -Wall -Wextra -Werror \
   -DFREEINK_DEVICE_EEGO_A4=1 \

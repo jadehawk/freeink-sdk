@@ -171,6 +171,9 @@ int main() {
   CHECK(!bm.readStatus().chargingKnown);
   CHECK(!BatteryMonitor::enterShipMode());
 
+  CHECK(loggedInfos == 1 && loggedErrors == 0);
+  CHECK(std::strcmp(lastLog, "Detected charger: SGM41562 (I2C 0x03)") == 0);
+
   std::printf("%d checks, %d failures\n", checksRun, checksFailed);
   return checksFailed == 0 ? 0 : 1;
 }
