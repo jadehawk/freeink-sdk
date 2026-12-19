@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#define log_e(...) ((void)0)
 inline unsigned long fakeNow = 0;
 inline unsigned long millis() { return fakeNow; }
 inline void delay(unsigned long ms) { fakeNow += ms; }
